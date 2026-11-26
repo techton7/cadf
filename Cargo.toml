@@ -1,0 +1,15 @@
+[package]
+name = "cadf"
+version = "0.1.0"
+edition = "2021"
+authors = ["GoCoder <gocoder7@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Open CAD file format (CADF) specification types, header codec, and runtime foundations."
+repository = "https://github.com/techton7/cadf"
+homepage = "https://github.com/techton7/cadf"
+readme = "README.md"
+keywords = ["cad", "cadf", "file-format", "geometry", "drafting"]
+categories = ["encoding", "graphics", "data-structures"]
+exclude = ["/.ah"]
+
+[dependencies]
