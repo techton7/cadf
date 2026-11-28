@@ -19,6 +19,7 @@ extern crate alloc;
 pub mod codec;
 pub mod container;
 pub mod error;
+pub mod extensions;
 pub mod hash;
 pub mod limits;
 #[cfg(feature = "std")]
@@ -42,6 +43,15 @@ pub use container::{
     SuperblockSlot, Toc, SUPERBLOCK_SLOT_LEN, SUPERBLOCK_TOTAL_LEN, TOC_MAGIC, TOC_VERSION,
 };
 pub use error::{Error, Result};
+pub use extensions::{
+    compute_hard_reachable_refs, decode_extensions_chunk, detect_stale_bindings,
+    encode_extensions_chunk, purge_unreferenced_tables, reconcile_extensions_on_save,
+    verify_referential_integrity, BindingKind, CustomEntityEnvelope, ExtensionRecord,
+    ExtensionStore, IntegrityIssue, OnDeletePolicy, OnTargetModifyPolicy, PurgeReport,
+    ReachableRefs, ReconcileOptions, ReconcileReport, RefKind, RefStrength, TransformPolicy,
+    TypedRef, CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED, CUSTOM_ENTITY_FLAG_INVALIDATED,
+    EXTENSIONS_MAGIC, EXTENSIONS_VERSION, EXTENSION_FLAG_STALE_BINDING, IDENTITY_TRANSFORM,
+};
 pub use hash::{verify_xxh3_64, xxh3_64};
 pub use limits::{
     checked_add_u64, checked_mul_bounded, checked_mul_usize, try_alloc_zeroed_bytes,
@@ -56,10 +66,11 @@ pub use schema::{
     ENTITY_TILE_VERSION, MAX_SPLINE_DEGREE,
 };
 pub use spatial::{
-    merge_visible_tiles, partition_space_entities, xy_to_hilbert, LayerSummary, PackedRTree,
-    PartitionConfig, PartitionedSpace, RTreeLeafEntry, SpatialTier, SpatialTile, SpatialTileHeader,
-    DEFAULT_OVERSIZED_MULTIPLIER, DEFAULT_TARGET_TILE_ENTITIES, RTREE_BRANCHING_FACTOR,
-    RTREE_MAGIC, SPATIAL_SCHEMA_VERSION, SPATIAL_TILE_MAGIC,
+    merge_visible_tiles, partition_space_entities, partition_space_with_custom_entities,
+    xy_to_hilbert, CombinedSpatialTile, LayerSummary, PackedRTree, PartitionConfig,
+    PartitionedSpace, PartitionedSpaceWithCustom, RTreeLeafEntry, SpatialTier, SpatialTile,
+    SpatialTileHeader, DEFAULT_OVERSIZED_MULTIPLIER, DEFAULT_TARGET_TILE_ENTITIES,
+    RTREE_BRANCHING_FACTOR, RTREE_MAGIC, SPATIAL_SCHEMA_VERSION, SPATIAL_TILE_MAGIC,
 };
 pub use tables::{
     BlockDefinition, BlockId, Color, CoreTables, Layer, LayerFlags, LayerId, Layout, LayoutKind,

@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 use crate::error::{Error, Result};
+use crate::extensions::CustomEntityEnvelope;
 use crate::limits::{try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget};
 use crate::schema::{
     decode_tile_entities, encode_tile_entities, max_f64, sqrt_f64, Aabb3, Entity, EntityId,
@@ -597,6 +598,293 @@ fn build_tile(
             layer_summary,
         },
         entities,
+    })
+}
+
+/// Space-scoped spatial tile containing both core [`Entity`] items and [`CustomEntityEnvelope`]s.
+///
+/// The [`SpatialTileHeader`] reflects the combined AABB, `rtc_origin`, `entity_count`,
+/// and [`LayerSummary`] across both core and custom entities so R-tree queries and
+/// frozen/hidden layer skipping remain accurate when custom entities are transformed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CombinedSpatialTile {
+    /// Tile spatial and layer metadata header covering both core and custom entities.
+    pub header: SpatialTileHeader,
+    /// Core entities in this tile, sorted ascending by `(draw_order, entity_id)`.
+    pub entities: Vec<Entity>,
+    /// Custom entity envelopes in this tile, sorted ascending by `(draw_order, entity_id)`.
+    pub custom_entities: Vec<CustomEntityEnvelope>,
+}
+
+/// Result of 2-tier spatial partitioning over both core entities and [`CustomEntityEnvelope`]s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartitionedSpaceWithCustom {
+    /// Optional Tier 0 tile holding oversized core and custom entities.
+    pub oversized: Option<CombinedSpatialTile>,
+    /// Tier 1 Hilbert-clustered local tiles.
+    pub local_tiles: Vec<CombinedSpatialTile>,
+}
+
+impl PartitionedSpaceWithCustom {
+    /// Builds a [`PackedRTree`] over all Tier 1 `local_tiles`, assigning sequential chunk IDs
+    /// `base_chunk_id + tile_index`.
+    pub fn build_rtree(&self, base_chunk_id: u64) -> Result<PackedRTree> {
+        let mut leaves = try_vec_with_capacity::<RTreeLeafEntry>(self.local_tiles.len())?;
+        for (idx, tile) in self.local_tiles.iter().enumerate() {
+            let chunk_id = base_chunk_id
+                .checked_add(idx as u64)
+                .ok_or(Error::InvalidData("rtree chunk_id overflow"))?;
+            leaves.push(RTreeLeafEntry {
+                chunk_id,
+                aabb: tile.header.aabb,
+                layer_summary: tile.header.layer_summary.clone(),
+            });
+        }
+        PackedRTree::build(&leaves)
+    }
+}
+
+enum CombinedItem {
+    Core(Entity),
+    Custom(CustomEntityEnvelope),
+}
+
+impl CombinedItem {
+    const fn draw_order(&self) -> u32 {
+        match self {
+            Self::Core(e) => e.common.draw_order,
+            Self::Custom(c) => c.draw_order,
+        }
+    }
+
+    const fn entity_id(&self) -> EntityId {
+        match self {
+            Self::Core(e) => e.common.entity_id,
+            Self::Custom(c) => c.entity_id,
+        }
+    }
+
+    const fn layer_id(&self) -> LayerId {
+        match self {
+            Self::Core(e) => e.common.layer_id,
+            Self::Custom(c) => c.layer_id,
+        }
+    }
+}
+
+/// Partitions a space's live core [`Entity`] items together with live [`CustomEntityEnvelope`]s
+/// belonging to `space_id` into Tier 0 (`Oversized`) and Tier 1 (`LocalHilbert`) tiles.
+///
+/// Envelopes whose `space_id` does not match `space_id` are ignored. Matching envelopes
+/// contribute their current `aabb`, `draw_order`, and `layer_id` to tile AABBs, layer summaries,
+/// and the resulting [`PackedRTree`], ensuring that transforming a [`CustomEntityEnvelope`]
+/// moves it to its new R-tree AABB and out of its old AABB on re-save.
+pub fn partition_space_with_custom_entities(
+    space_id: SpaceId,
+    entities: Vec<Entity>,
+    custom_entities: Vec<CustomEntityEnvelope>,
+    config: &PartitionConfig,
+) -> Result<PartitionedSpaceWithCustom> {
+    if config.target_tile_entities == 0 {
+        return Err(Error::InvalidData("target_tile_entities must be >= 1"));
+    }
+    validate_finite_f64(
+        config.oversized_diagonal_multiplier,
+        "partition.oversized_diagonal_multiplier",
+    )?;
+    if config.oversized_diagonal_multiplier <= 0.0 {
+        return Err(Error::InvalidData(
+            "oversized_diagonal_multiplier must be > 0",
+        ));
+    }
+    if let Some(ext) = config.explicit_tile_extent {
+        validate_finite_f64(ext, "partition.explicit_tile_extent")?;
+        if ext <= 0.0 {
+            return Err(Error::InvalidData("explicit_tile_extent must be > 0"));
+        }
+    }
+
+    let matching_custom: Vec<CustomEntityEnvelope> = custom_entities
+        .into_iter()
+        .filter(|env| env.space_id == space_id)
+        .collect();
+
+    let total_len =
+        entities
+            .len()
+            .checked_add(matching_custom.len())
+            .ok_or(Error::OutOfMemory {
+                requested: usize::MAX,
+            })?;
+    if total_len == 0 {
+        return Ok(PartitionedSpaceWithCustom {
+            oversized: None,
+            local_tiles: Vec::new(),
+        });
+    }
+
+    let mut items = try_vec_with_capacity::<(CombinedItem, Aabb3, f64)>(total_len)?;
+    let mut diagonals = try_vec_with_capacity::<f64>(total_len)?;
+
+    for entity in entities {
+        let aabb = entity.aabb()?;
+        let diag = aabb.diagonal();
+        validate_finite_f64(diag, "entity.aabb.diagonal")?;
+        diagonals.push(diag);
+        items.push((CombinedItem::Core(entity), aabb, diag));
+    }
+    for env in matching_custom {
+        env.validate()?;
+        let aabb = env.aabb;
+        let diag = aabb.diagonal();
+        validate_finite_f64(diag, "custom_entity.aabb.diagonal")?;
+        diagonals.push(diag);
+        items.push((CombinedItem::Custom(env), aabb, diag));
+    }
+
+    let tile_extent = if let Some(ext) = config.explicit_tile_extent {
+        ext
+    } else {
+        diagonals.sort_unstable_by(f64::total_cmp);
+        let median_diag = diagonals[diagonals.len() / 2];
+        let outlier_cutoff = max_f64(median_diag * 10.0, 1e-6);
+
+        let mut cluster_aabb: Option<Aabb3> = None;
+        for &(_, ref aabb, diag) in &items {
+            if diag <= outlier_cutoff {
+                cluster_aabb = Some(match cluster_aabb {
+                    Some(cur) => cur.union(aabb),
+                    None => *aabb,
+                });
+            }
+        }
+        let ref_aabb = match cluster_aabb {
+            Some(b) => b,
+            None => items[0].1,
+        };
+        let ext = ref_aabb.extent();
+        let local_span = max_f64(ext[0], ext[1]);
+        let num_tiles = items.len().div_ceil(config.target_tile_entities);
+        if num_tiles <= 1 {
+            max_f64(local_span, median_diag)
+        } else {
+            max_f64(local_span / sqrt_f64(num_tiles as f64), median_diag)
+        }
+    };
+
+    let oversized_threshold = config.oversized_diagonal_multiplier * tile_extent;
+
+    let mut oversized_items: Vec<(CombinedItem, Aabb3)> = Vec::new();
+    let mut local_items: Vec<(CombinedItem, Aabb3)> = Vec::new();
+
+    for (item, aabb, diag) in items {
+        if oversized_threshold > 0.0 && diag > oversized_threshold {
+            oversized_items.push((item, aabb));
+        } else {
+            local_items.push((item, aabb));
+        }
+    }
+
+    let oversized = if oversized_items.is_empty() {
+        None
+    } else {
+        Some(build_combined_tile(
+            space_id,
+            SpatialTier::Oversized,
+            oversized_items,
+        )?)
+    };
+
+    let mut local_tiles = Vec::new();
+    if !local_items.is_empty() {
+        let mut local_bounds = local_items[0].1;
+        for (_, aabb) in &local_items[1..] {
+            local_bounds = local_bounds.union(aabb);
+        }
+        let span_x = local_bounds.max[0] - local_bounds.min[0];
+        let span_y = local_bounds.max[1] - local_bounds.min[1];
+
+        let mut keyed =
+            try_vec_with_capacity::<(u32, EntityId, CombinedItem, Aabb3)>(local_items.len())?;
+        for (item, aabb) in local_items {
+            let c = aabb.centroid();
+            let hx = quantize_coord_u16(c[0], local_bounds.min[0], span_x);
+            let hy = quantize_coord_u16(c[1], local_bounds.min[1], span_y);
+            let hkey = xy_to_hilbert(u32::from(hx), u32::from(hy));
+            let eid = item.entity_id();
+            keyed.push((hkey, eid, item, aabb));
+        }
+
+        keyed.sort_unstable_by_key(|&(hkey, eid, _, _)| (hkey, eid));
+
+        let mut iter = keyed.into_iter();
+        loop {
+            let mut batch: Vec<(CombinedItem, Aabb3)> = Vec::new();
+            for _ in 0..config.target_tile_entities {
+                if let Some((_, _, item, aabb)) = iter.next() {
+                    batch.push((item, aabb));
+                } else {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            local_tiles.push(build_combined_tile(
+                space_id,
+                SpatialTier::LocalHilbert,
+                batch,
+            )?);
+        }
+    }
+
+    Ok(PartitionedSpaceWithCustom {
+        oversized,
+        local_tiles,
+    })
+}
+
+fn build_combined_tile(
+    space_id: SpaceId,
+    tier: SpatialTier,
+    mut items: Vec<(CombinedItem, Aabb3)>,
+) -> Result<CombinedSpatialTile> {
+    items.sort_unstable_by_key(|(item, _)| (item.draw_order(), item.entity_id()));
+
+    let mut aabb = items[0].1;
+    let mut layer_summary = LayerSummary::empty();
+    let mut entities = Vec::new();
+    let mut custom_entities = Vec::new();
+
+    for (item, item_aabb) in items {
+        aabb = aabb.union(&item_aabb);
+        layer_summary.insert(item.layer_id());
+        match item {
+            CombinedItem::Core(e) => entities.push(e),
+            CombinedItem::Custom(c) => custom_entities.push(c),
+        }
+    }
+
+    let rtc_origin = aabb.centroid();
+    validate_finite_point3(rtc_origin, "spatial_tile.rtc_origin")?;
+    let total_count = entities
+        .len()
+        .checked_add(custom_entities.len())
+        .ok_or(Error::InvalidData("tile entity count overflow"))?;
+    let entity_count = u32::try_from(total_count)
+        .map_err(|_| Error::InvalidData("tile entity count exceeds u32"))?;
+
+    Ok(CombinedSpatialTile {
+        header: SpatialTileHeader {
+            space_id,
+            tier,
+            entity_count,
+            aabb,
+            rtc_origin,
+            layer_summary,
+        },
+        entities,
+        custom_entities,
     })
 }
 
