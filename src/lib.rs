@@ -18,6 +18,7 @@ extern crate alloc;
 
 pub mod codec;
 pub mod container;
+pub mod document;
 pub mod error;
 pub mod extensions;
 pub mod hash;
@@ -41,6 +42,12 @@ pub use container::{
     encode_dual_superblock, select_active_superblock, ChunkEntry, ChunkFlags, ChunkKind,
     ChunkSource, CodecId, ContainerReader, ExtensionDecl, SliceSource, SuperblockFlags,
     SuperblockSlot, Toc, SUPERBLOCK_SLOT_LEN, SUPERBLOCK_TOTAL_LEN, TOC_MAGIC, TOC_VERSION,
+};
+pub use document::{
+    diff_containers, doctor_container, inspect_container, local_tile_chunk_id,
+    oversized_tile_chunk_id, spatial_index_chunk_id, verify_container, ActiveSlot, DiffReport,
+    DoctorReport, Document, IssueSeverity, SlotHealth, VerifyIssue, VerifyReport,
+    CHUNK_ID_EXTENSIONS, CHUNK_ID_METADATA, CHUNK_ID_STRINGS, CHUNK_ID_TABLES,
 };
 pub use error::{Error, Result};
 pub use extensions::{

@@ -17,6 +17,11 @@ default = ["std", "lz4"]
 std = []
 lz4 = ["dep:lz4_flex"]
 
+[[bin]]
+name = "cadf"
+path = "src/bin/cadf.rs"
+required-features = ["std"]
+
 [dependencies]
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode", "checked-decode"], optional = true }

@@ -1031,6 +1031,66 @@ impl PackedRTree {
         self.nodes.is_empty()
     }
 
+    /// Returns all leaf entries stored at level 0 of this [`PackedRTree`].
+    #[must_use]
+    pub fn leaves(&self) -> Vec<RTreeLeafEntry> {
+        let count = self.leaf_count();
+        let mut out = Vec::with_capacity(count);
+        for node in self.nodes.iter().take(count) {
+            out.push(RTreeLeafEntry {
+                chunk_id: node.chunk_id,
+                aabb: node.aabb,
+                layer_summary: node.layer_summary.clone(),
+            });
+        }
+        out
+    }
+
+    /// Verifies that every internal node's AABB encloses all of its children's AABBs
+    /// and that level counts match [`RTREE_BRANCHING_FACTOR`].
+    pub fn verify_internal_consistency(&self) -> Result<()> {
+        if self.nodes.is_empty() {
+            return Ok(());
+        }
+        if self.level_offsets.is_empty() || self.level_offsets[0] != 0 {
+            return Err(Error::InvalidData(
+                "PackedRTree missing root level offset 0",
+            ));
+        }
+        for level in 1..self.level_offsets.len() {
+            let parent_len = self.level_len(level);
+            let child_len = self.level_len(level - 1);
+            let expected_parents = child_len.div_ceil(RTREE_BRANCHING_FACTOR);
+            if parent_len != expected_parents {
+                return Err(Error::InvalidData(
+                    "PackedRTree internal level node count does not match branching factor",
+                ));
+            }
+            let parent_start = self.level_offsets[level];
+            let child_start = self.level_offsets[level - 1];
+            for p in 0..parent_len {
+                let parent = &self.nodes[parent_start + p];
+                let c_begin = p * RTREE_BRANCHING_FACTOR;
+                let c_end = (c_begin + RTREE_BRANCHING_FACTOR).min(child_len);
+                for c in c_begin..c_end {
+                    let child = &self.nodes[child_start + c];
+                    if child.aabb.min[0] < parent.aabb.min[0]
+                        || child.aabb.min[1] < parent.aabb.min[1]
+                        || child.aabb.min[2] < parent.aabb.min[2]
+                        || child.aabb.max[0] > parent.aabb.max[0]
+                        || child.aabb.max[1] > parent.aabb.max[1]
+                        || child.aabb.max[2] > parent.aabb.max[2]
+                    {
+                        return Err(Error::InvalidData(
+                            "PackedRTree internal node AABB does not enclose child AABB",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Queries all leaf `chunk_id`s whose AABB intersects `bbox` and whose [`LayerSummary`]
     /// contains at least one visible layer according to `is_layer_visible`.
     ///
