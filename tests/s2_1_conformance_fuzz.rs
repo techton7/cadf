@@ -10,7 +10,7 @@ use cadf::{
     canonical_geometry_fingerprint, detect_stale_bindings, diff_containers, doctor_container,
     encode_dual_superblock, inspect_container, local_tile_chunk_id, select_active_superblock,
     spatial_index_chunk_id, verify_container, xxh3_64, Aabb3, ActiveSlot, BindingKind,
-    BlockDefinition, BlockId, Color, CommonProps, ContainerReader, CoreTables,
+    BlockDefinition, BlockId, ChunkSource, Color, CommonProps, ContainerReader, CoreTables,
     CustomEntityEnvelope, Document, Entity, EntityGeometry, EntityId, ExtensionDecl,
     ExtensionRecord, ExtensionStore, HatchLoop, IdGenerator, IssueSeverity, Layer, LayerFlags,
     LayerId, Layout, LayoutKind, Limits, Linetype, LinetypeId, Metadata, OnDeletePolicy,
@@ -384,7 +384,7 @@ fn build_rich_fixture_document() -> (
             space_id: model_space,
             layer_id: layer0,
             draw_order: 45,
-            aabb: Aabb3::new([0.0, 10.0, 0.0], [10.0, 12.0, 3.0]).expect("wall aabb"),
+            aabb: Aabb3::new([-500.0, -500.0, 0.0], [-490.0, -498.0, 3.0]).expect("wall aabb"),
             envelope_transform: IDENTITY_TRANSFORM,
             transform_policy: TransformPolicy::Rigid2D,
             proxy_geometry_ref: None,
@@ -451,6 +451,7 @@ fn build_rich_fixture_document() -> (
         extensions,
         blobs,
         disposable_caches,
+        source_provenance: BTreeMap::new(),
     };
 
     (
@@ -735,10 +736,10 @@ fn end_to_end_mixed_version_cross_editor_roundtrip() {
     let mut doc_b =
         Document::open(SliceSource::new(&bytes_v1), Limits::default(), &[]).expect("Editor B open");
 
-    // 2a. Editor B translates the CustomEntityEnvelope by (+500, +300, 0)
+    // 2a. Editor B translates the CustomEntityEnvelope by (+1500, +1500, 0)
     let translate = [
-        1.0, 0.0, 0.0, 500.0, //
-        0.0, 1.0, 0.0, 300.0, //
+        1.0, 0.0, 0.0, 1500.0, //
+        0.0, 1.0, 0.0, 1500.0, //
         0.0, 0.0, 1.0, 0.0, //
         0.0, 0.0, 0.0, 1.0,
     ];
@@ -776,14 +777,20 @@ fn end_to_end_mixed_version_cross_editor_roundtrip() {
     assert!(!purge_report.purged_layers.contains(&hard_ref_layer_id));
     assert!(!purge_report.purged_blocks.contains(&hard_ref_block_id));
 
-    // 2e. Editor B re-saves
+    // 2e. Editor B re-saves with multi-tile partitioning so R-tree AABB migration is strict
+    let multi_tile_cfg = PartitionConfig {
+        target_tile_entities: 4,
+        ..PartitionConfig::default()
+    };
     let (bytes_v2, _) = doc_b
-        .encode_to_vec(
+        .encode_to_vec_with_config(
             DEFAULT_TEST_CODEC,
             &SnapshotWriteOptions {
                 generation: 2,
                 max_disposable_bytes: None,
             },
+            &multi_tile_cfg,
+            ReconcileOptions::default(),
         )
         .expect("Editor B save");
 
@@ -832,9 +839,16 @@ fn end_to_end_mixed_version_cross_editor_roundtrip() {
     let hits_new = rtree
         .query_bbox(&new_aabb, |_| true)
         .expect("query new aabb");
+    let hits_old = rtree
+        .query_bbox(&old_aabb, |_| true)
+        .expect("query old aabb");
     assert!(
         !hits_new.is_empty(),
         "rebuilt R-tree must locate transformed custom entity at new AABB"
+    );
+    assert!(
+        hits_old.is_empty(),
+        "rebuilt R-tree must no longer locate transformed custom entity at old AABB"
     );
 
     // 4b. Stale binding flagged + fingerprint mismatch detected
@@ -879,15 +893,44 @@ fn end_to_end_mixed_version_cross_editor_roundtrip() {
         .all(|b| b.id != unreferenced_block_id));
 }
 
+struct CountingSource<'a> {
+    inner: SliceSource<'a>,
+    reads: std::cell::RefCell<Vec<(u64, usize)>>,
+}
+
+impl<'a> CountingSource<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            inner: SliceSource::new(data),
+            reads: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn read_count(&self) -> usize {
+        self.reads.borrow().len()
+    }
+}
+
+impl ChunkSource for CountingSource<'_> {
+    fn len(&self) -> cadf::Result<u64> {
+        self.inner.len()
+    }
+
+    fn read_range(&self, offset: u64, buf: &mut [u8]) -> cadf::Result<()> {
+        self.reads.borrow_mut().push((offset, buf.len()));
+        self.inner.read_range(offset, buf)
+    }
+}
+
 #[test]
 fn deterministic_diff_ignores_disposable_caches_and_reuses_untouched_chunks_verbatim() {
-    let (mut doc, ..) = build_rich_fixture_document();
+    let (initial_doc, ..) = build_rich_fixture_document();
     let partition_cfg = PartitionConfig {
         target_tile_entities: 3, // multiple tiles in ModelSpace + PaperSpace
         ..PartitionConfig::default()
     };
 
-    let (bytes_v1, stats_v1) = doc
+    let (bytes_v1, stats_v1) = initial_doc
         .encode_to_vec_with_config(
             DEFAULT_TEST_CODEC,
             &SnapshotWriteOptions::default(),
@@ -896,11 +939,19 @@ fn deterministic_diff_ignores_disposable_caches_and_reuses_untouched_chunks_verb
         )
         .expect("save v1");
     assert!(stats_v1.chunks_written > 4);
+    assert_eq!(stats_v1.chunks_encoded, stats_v1.chunks_written);
     assert_eq!(stats_v1.chunks_reused_verbatim, 0);
 
-    // 1. Unchanged save via save_reusing_from_source is byte-identical with 100% verbatim reuse
-    let prev_reader =
-        ContainerReader::open(SliceSource::new(&bytes_v1), Limits::default(), &[]).expect("open");
+    // Open via Document::open so source_provenance is populated for zero-recompression reuse.
+    let mut doc = Document::open(SliceSource::new(&bytes_v1), Limits::default(), &[])
+        .expect("open v1 document");
+    assert_eq!(doc.source_provenance.len(), stats_v1.chunks_written);
+
+    // 1. Unchanged save via save_reusing_from_source is byte-identical with 0 re-compressions
+    //    and 100% verbatim reuse.
+    let prev_reader = ContainerReader::open(CountingSource::new(&bytes_v1), Limits::default(), &[])
+        .expect("open counting reader");
+    let reads_after_open = prev_reader.source().read_count();
     let (bytes_same, stats_same) = doc
         .save_reusing_from_source_with_config(
             &prev_reader,
@@ -912,7 +963,13 @@ fn deterministic_diff_ignores_disposable_caches_and_reuses_untouched_chunks_verb
         .expect("unchanged reuse save");
     assert_eq!(bytes_same, bytes_v1);
     assert_eq!(stats_same.chunks_written, 0);
+    assert_eq!(stats_same.chunks_encoded, 0);
     assert_eq!(stats_same.chunks_reused_verbatim, stats_v1.chunks_written);
+    // Exactly 1 raw range read per reused chunk (0 extra reads / 0 decompressions).
+    assert_eq!(
+        prev_reader.source().read_count() - reads_after_open,
+        stats_v1.chunks_written
+    );
 
     // 2. Modifying ONLY a disposable cache chunk produces ZERO diff in diff_containers
     let mut doc_cache_only = doc.clone();
@@ -929,6 +986,7 @@ fn deterministic_diff_ignores_disposable_caches_and_reuses_untouched_chunks_verb
         )
         .expect("cache-only save");
     assert_eq!(stats_cache.chunks_written, 1);
+    assert_eq!(stats_cache.chunks_encoded, 1);
     assert_eq!(
         stats_cache.chunks_reused_verbatim,
         stats_v1.chunks_written - 1
@@ -947,6 +1005,7 @@ fn deterministic_diff_ignores_disposable_caches_and_reuses_untouched_chunks_verb
     );
 
     // 3. Modifying only PaperSpace preserves ModelSpace tiles, tables, strings, blobs verbatim
+    //    with zero re-compression of untouched chunks.
     let paper_entities = doc.spaces.get_mut(&SpaceId(1)).expect("paper space");
     paper_entities[0].geometry = EntityGeometry::Line {
         start: [10.0, 10.0, 0.0],
@@ -962,7 +1021,8 @@ fn deterministic_diff_ignores_disposable_caches_and_reuses_untouched_chunks_verb
         )
         .expect("paper edit save");
     assert!(stats_edited.chunks_reused_verbatim > 0);
-    assert!(stats_edited.chunks_written > 0);
+    assert_eq!(stats_edited.chunks_encoded, stats_edited.chunks_written);
+    assert!(stats_edited.chunks_encoded < stats_v1.chunks_written);
     assert!(verify_container(&SliceSource::new(&bytes_edited), Limits::default()).ok);
 
     let diff_edited = diff_containers(
@@ -973,6 +1033,104 @@ fn deterministic_diff_ignores_disposable_caches_and_reuses_untouched_chunks_verb
     .expect("diff paper edit");
     assert!(!diff_edited.identical);
     assert!(diff_edited.lines.iter().any(|l| l.contains("space=1")));
+}
+
+#[test]
+fn space_aware_purge_does_not_keep_unreferenced_block_space_entities_alive() {
+    let (mut doc, .., unreferenced_layer_id, unreferenced_block_id) = build_rich_fixture_document();
+
+    // Place a core entity INSIDE the unreferenced block's own space referencing unreferenced_layer_id.
+    // Because unreferenced_block_id is never inserted in ModelSpace/PaperSpace or Hard-referenced,
+    // space-aware Document::purge() must purge BOTH unreferenced_block_id and unreferenced_layer_id!
+    let unref_block_space = doc
+        .tables
+        .blocks
+        .iter()
+        .find(|b| b.id == unreferenced_block_id)
+        .expect("unreferenced block")
+        .space_id;
+    let mut ids = IdGenerator::new(0xBEEF_9999);
+    doc.spaces
+        .entry(unref_block_space)
+        .or_default()
+        .push(Entity {
+            common: CommonProps::new(ids.next_id(), 1, unreferenced_layer_id),
+            geometry: EntityGeometry::Point([1.0, 2.0, 3.0]),
+        });
+
+    let report = doc.purge();
+    assert!(report.purged_blocks.contains(&unreferenced_block_id));
+    assert!(report.purged_layers.contains(&unreferenced_layer_id));
+}
+
+#[cfg(feature = "lz4")]
+#[test]
+fn tile_coordinate_pools_use_byte_stream_split_f64_with_bit_exactness_and_compression() {
+    use cadf::{
+        decode_chunk_payload, decode_tile_entities, encode_chunk_payload, encode_tile_entities,
+        CodecId,
+    };
+
+    let mut ids = IdGenerator::new(0x050A_7F64);
+    let mut entities = Vec::new();
+    for i in 0..256u32 {
+        let base_x = 500_000.0 + f64::from(i) * 0.125;
+        let base_y = 4_200_000.0 + f64::from(i) * 0.25;
+        let z = if i == 0 {
+            -0.0_f64
+        } else if i == 1 {
+            f64::from_bits(1) // smallest positive subnormal
+        } else {
+            100.0 + f64::from(i) * 0.0625
+        };
+        entities.push(Entity {
+            common: CommonProps::new(ids.next_id(), i, LayerId(0)),
+            geometry: EntityGeometry::Line {
+                start: [base_x, base_y, z],
+                end: [base_x + 1.5, base_y + 2.5, z],
+            },
+        });
+    }
+
+    let raw_tile = encode_tile_entities(&entities).expect("encode tile");
+    let compressed =
+        encode_chunk_payload(CodecId::ByteStreamSplitLz4, &raw_tile, 1).expect("lz4 compress");
+    // Structured civil coordinates with 8-lane byte-stream-split compress strongly under LZ4.
+    assert!(
+        compressed.len() * 2 < raw_tile.len(),
+        "expected >2x compression on byte-stream-split civil f64 tile: comp={} raw={}",
+        compressed.len(),
+        raw_tile.len()
+    );
+
+    let limits = Limits::default();
+    let mut budget = WorkBudget::new(limits.max_work_units);
+    let decompressed = decode_chunk_payload(
+        CodecId::ByteStreamSplitLz4,
+        &compressed,
+        raw_tile.len() as u64,
+        &limits,
+        &mut budget,
+    )
+    .expect("lz4 decompress");
+    let decoded = decode_tile_entities(&decompressed, &limits, &mut budget).expect("decode tile");
+    assert_eq!(decoded.len(), entities.len());
+
+    // Verify exact IEEE-754 bit patterns including -0.0 and subnormal.
+    for (orig, dec) in entities.iter().zip(decoded.iter()) {
+        match (&orig.geometry, &dec.geometry) {
+            (
+                EntityGeometry::Line { start: s1, end: e1 },
+                EntityGeometry::Line { start: s2, end: e2 },
+            ) => {
+                for axis in 0..3 {
+                    assert_eq!(s1[axis].to_bits(), s2[axis].to_bits());
+                    assert_eq!(e1[axis].to_bits(), e2[axis].to_bits());
+                }
+            }
+            _ => panic!("expected Line"),
+        }
+    }
 }
 
 #[test]

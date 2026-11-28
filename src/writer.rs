@@ -72,6 +72,8 @@ impl ChunkInput<'_> {
 pub struct WriteStats {
     /// Number of newly encoded chunks written.
     pub chunks_written: usize,
+    /// Number of chunks that ran through `encode_chunk_payload` (compression/encoding).
+    pub chunks_encoded: usize,
     /// Number of untouched chunks copied verbatim with zero re-decompression or re-compression.
     pub chunks_reused_verbatim: usize,
     /// Total bytes emitted in the finalized `.cadf` container.
@@ -224,6 +226,7 @@ impl<'a> SnapshotWriter<'a> {
                 stats.chunks_reused_verbatim += 1;
             } else {
                 stats.chunks_written += 1;
+                stats.chunks_encoded += 1;
             }
 
             toc_chunks.push(ChunkEntry {

@@ -1463,6 +1463,220 @@ pub fn purge_unreferenced_tables(
     report
 }
 
+/// Computes space-aware hard reachability where core entities inside a [`crate::tables::BlockDefinition`]
+/// space are NOT seeded as roots; they become reachable only when their enclosing `BlockDefinition`
+/// is reached from a layout space or a `Hard` extension reference.
+#[must_use]
+pub fn compute_hard_reachable_refs_by_space(
+    tables: &CoreTables,
+    spaces: &BTreeMap<SpaceId, Vec<Entity>>,
+    extensions: &ExtensionStore,
+) -> ReachableRefs {
+    let mut layer_linetype: BTreeMap<LayerId, LinetypeId> = BTreeMap::new();
+    for layer in &tables.layers {
+        layer_linetype.insert(layer.id, layer.linetype_id);
+    }
+
+    let mut block_space: BTreeMap<BlockId, SpaceId> = BTreeMap::new();
+    let mut block_spaces: BTreeSet<SpaceId> = BTreeSet::new();
+    for block in &tables.blocks {
+        block_space.insert(block.id, block.space_id);
+        block_spaces.insert(block.space_id);
+    }
+
+    let mut core_entity_map: BTreeMap<EntityId, &Entity> = BTreeMap::new();
+    let mut core_entities_by_space: BTreeMap<SpaceId, Vec<EntityId>> = BTreeMap::new();
+    for (&sid, entities) in spaces {
+        let entry = core_entities_by_space.entry(sid).or_default();
+        for entity in entities {
+            core_entity_map.insert(entity.common.entity_id, entity);
+            entry.push(entity.common.entity_id);
+        }
+    }
+
+    let mut custom_entity_map: BTreeMap<EntityId, &CustomEntityEnvelope> = BTreeMap::new();
+    let mut custom_entities_by_space: BTreeMap<SpaceId, Vec<EntityId>> = BTreeMap::new();
+    for env in &extensions.custom_entities {
+        custom_entity_map.insert(env.entity_id, env);
+        custom_entities_by_space
+            .entry(env.space_id)
+            .or_default()
+            .push(env.entity_id);
+    }
+
+    let mut records_by_target: BTreeMap<EntityId, Vec<usize>> = BTreeMap::new();
+    for (idx, rec) in extensions.records.iter().enumerate() {
+        match &rec.binding {
+            BindingKind::DocumentScoped => {}
+            BindingKind::EntityAttached { target_id, .. } => {
+                records_by_target.entry(*target_id).or_default().push(idx);
+            }
+            BindingKind::MultiEntityAttached { target_ids, .. } => {
+                for &tid in target_ids {
+                    records_by_target.entry(tid).or_default().push(idx);
+                }
+            }
+        }
+    }
+
+    let mut worklist: Vec<ReachNode> = Vec::new();
+
+    // Seed roots ONLY from non-block spaces (ModelSpace / PaperSpace layouts).
+    for (&sid, entities) in spaces {
+        if !block_spaces.contains(&sid) {
+            for entity in entities {
+                worklist.push(ReachNode::Entity(entity.common.entity_id));
+            }
+        }
+    }
+
+    // Seed roots: all custom entities not scoped exclusively to a block definition space.
+    for env in &extensions.custom_entities {
+        if !block_spaces.contains(&env.space_id) {
+            worklist.push(ReachNode::Entity(env.entity_id));
+        }
+    }
+
+    // Seed roots: all Hard refs of all live extension records.
+    for rec in &extensions.records {
+        for &r in &rec.refs {
+            push_hard_typed_ref(&mut worklist, r);
+        }
+    }
+
+    let mut reachable = ReachableRefs::default();
+
+    while let Some(node) = worklist.pop() {
+        match node {
+            ReachNode::Layer(lid) => {
+                if reachable.layers.insert(lid) {
+                    if let Some(&ltid) = layer_linetype.get(&lid) {
+                        worklist.push(ReachNode::Linetype(ltid));
+                    }
+                }
+            }
+            ReachNode::Block(bid) => {
+                if reachable.blocks.insert(bid) {
+                    if let Some(&sid) = block_space.get(&bid) {
+                        if let Some(eids) = core_entities_by_space.get(&sid) {
+                            for &eid in eids {
+                                worklist.push(ReachNode::Entity(eid));
+                            }
+                        }
+                        if let Some(eids) = custom_entities_by_space.get(&sid) {
+                            for &eid in eids {
+                                worklist.push(ReachNode::Entity(eid));
+                            }
+                        }
+                    }
+                }
+            }
+            ReachNode::Linetype(ltid) => {
+                reachable.linetypes.insert(ltid);
+            }
+            ReachNode::TextStyle(tsid) => {
+                reachable.text_styles.insert(tsid);
+            }
+            ReachNode::DimStyle(dsid) => {
+                reachable.dim_styles.insert(dsid);
+            }
+            ReachNode::Blob(blob_id) => {
+                reachable.blobs.insert(blob_id);
+            }
+            ReachNode::Entity(eid) => {
+                if !reachable.entities.insert(eid) {
+                    continue;
+                }
+                if let Some(core) = core_entity_map.get(&eid) {
+                    worklist.push(ReachNode::Layer(core.common.layer_id));
+                    if let Some(ltid) = core.common.linetype_id {
+                        worklist.push(ReachNode::Linetype(ltid));
+                    }
+                    match &core.geometry {
+                        EntityGeometry::Text { style_id, .. }
+                        | EntityGeometry::MText { style_id, .. } => {
+                            worklist.push(ReachNode::TextStyle(*style_id));
+                        }
+                        EntityGeometry::BlockInsert { block_id, .. } => {
+                            worklist.push(ReachNode::Block(*block_id));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(env) = custom_entity_map.get(&eid) {
+                    worklist.push(ReachNode::Layer(env.layer_id));
+                    for &r in &env.refs {
+                        push_hard_typed_ref(&mut worklist, r);
+                    }
+                }
+                if let Some(rec_indices) = records_by_target.get(&eid) {
+                    for &idx in rec_indices {
+                        if let Some(rec) = extensions.records.get(idx) {
+                            for &r in &rec.refs {
+                                push_hard_typed_ref(&mut worklist, r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    reachable
+}
+
+/// Space-aware `PURGE` that seeds reachability from layout spaces rather than entities inside
+/// unreferenced [`crate::tables::BlockDefinition`] spaces.
+pub fn purge_unreferenced_tables_by_space(
+    tables: &mut CoreTables,
+    spaces: &BTreeMap<SpaceId, Vec<Entity>>,
+    extensions: &ExtensionStore,
+) -> PurgeReport {
+    let reachable = compute_hard_reachable_refs_by_space(tables, spaces, extensions);
+    let mut report = PurgeReport {
+        reachable,
+        ..PurgeReport::default()
+    };
+
+    tables.layers.retain(|layer| {
+        if report.reachable.layers.contains(&layer.id) {
+            true
+        } else {
+            report.purged_layers.push(layer.id);
+            false
+        }
+    });
+
+    tables.blocks.retain(|block| {
+        if report.reachable.blocks.contains(&block.id) {
+            true
+        } else {
+            report.purged_blocks.push(block.id);
+            false
+        }
+    });
+
+    tables.linetypes.retain(|lt| {
+        if report.reachable.linetypes.contains(&lt.id) {
+            true
+        } else {
+            report.purged_linetypes.push(lt.id);
+            false
+        }
+    });
+
+    tables.text_styles.retain(|ts| {
+        if report.reachable.text_styles.contains(&ts.id) {
+            true
+        } else {
+            report.purged_text_styles.push(ts.id);
+            false
+        }
+    });
+
+    report
+}
+
 /// Referential integrity violation reported by [`verify_referential_integrity`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegrityIssue {

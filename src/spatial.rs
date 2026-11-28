@@ -1085,6 +1085,20 @@ impl PackedRTree {
                             "PackedRTree internal node AABB does not enclose child AABB",
                         ));
                     }
+                    for w in 0..4 {
+                        if (child.layer_summary.mask[w] & !parent.layer_summary.mask[w]) != 0 {
+                            return Err(Error::InvalidData(
+                                "PackedRTree internal node layer_summary mask missing child layer bits",
+                            ));
+                        }
+                    }
+                    for &id in &child.layer_summary.overflow {
+                        if !parent.layer_summary.contains(LayerId(id)) {
+                            return Err(Error::InvalidData(
+                                "PackedRTree internal node layer_summary overflow missing child layer",
+                            ));
+                        }
+                    }
                 }
             }
         }

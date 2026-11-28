@@ -5,6 +5,52 @@
 //! - Tail Table of Contents (TOC) with `xxHash3-64` integrity verification and O(1) required-extension gating
 //! - Unified [`ChunkSource`] abstraction (`SliceSource` for `no_std`/WASM, [`FileSource`] for `std`)
 //! - Multi-layered DoS limits, CPU work budgets, and 32-bit-safe checked allocation helpers
+//!
+//! # Quick Start
+//!
+//! ```rust
+//! use cadf::{
+//!     verify_container, CodecId, CommonProps, Document, Entity, EntityGeometry, IdGenerator,
+//!     Layer, LayerFlags, LayerId, Limits, Linetype, LinetypeId, SliceSource, SnapshotWriteOptions,
+//!     SpaceId, Color,
+//! };
+//!
+//! let mut doc = Document::new();
+//! let layer_name = doc.strings.intern("0")?;
+//! let lt_name = doc.strings.intern("CONTINUOUS")?;
+//! let lt_desc = doc.strings.intern("Solid")?;
+//! doc.tables.linetypes.push(Linetype {
+//!     id: LinetypeId(0),
+//!     name: lt_name,
+//!     description: lt_desc,
+//!     dashes: Vec::new(),
+//! });
+//! doc.tables.layers.push(Layer {
+//!     id: LayerId(0),
+//!     name: layer_name,
+//!     color: Color::Index(7),
+//!     linetype_id: LinetypeId(0),
+//!     lineweight: 25,
+//!     flags: LayerFlags::PLOTTABLE,
+//! });
+//!
+//! let mut ids = IdGenerator::new(1);
+//! doc.spaces.entry(SpaceId(0)).or_default().push(Entity {
+//!     common: CommonProps::new(ids.next_id(), 10, LayerId(0)),
+//!     geometry: EntityGeometry::Line {
+//!         start: [0.0, 0.0, 0.0],
+//!         end: [100.0, 50.0, 0.0],
+//!     },
+//! });
+//!
+//! let (bytes, _stats) = doc.encode_to_vec(CodecId::Raw, &SnapshotWriteOptions::default())?;
+//! let report = verify_container(&SliceSource::new(&bytes), Limits::default());
+//! assert!(report.ok);
+//!
+//! let reopened = Document::open(SliceSource::new(&bytes), Limits::default(), &[])?;
+//! assert_eq!(reopened.spaces[&SpaceId(0)].len(), 1);
+//! # Ok::<(), cadf::Error>(())
+//! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -45,19 +91,20 @@ pub use container::{
 };
 pub use document::{
     diff_containers, doctor_container, inspect_container, local_tile_chunk_id,
-    oversized_tile_chunk_id, spatial_index_chunk_id, verify_container, ActiveSlot, DiffReport,
-    DoctorReport, Document, IssueSeverity, SlotHealth, VerifyIssue, VerifyReport,
+    oversized_tile_chunk_id, spatial_index_chunk_id, verify_container, ActiveSlot, ChunkProvenance,
+    DiffReport, DoctorReport, Document, IssueSeverity, SlotHealth, VerifyIssue, VerifyReport,
     CHUNK_ID_EXTENSIONS, CHUNK_ID_METADATA, CHUNK_ID_STRINGS, CHUNK_ID_TABLES,
 };
 pub use error::{Error, Result};
 pub use extensions::{
-    compute_hard_reachable_refs, decode_extensions_chunk, detect_stale_bindings,
-    encode_extensions_chunk, purge_unreferenced_tables, reconcile_extensions_on_save,
-    verify_referential_integrity, BindingKind, CustomEntityEnvelope, ExtensionRecord,
-    ExtensionStore, IntegrityIssue, OnDeletePolicy, OnTargetModifyPolicy, PurgeReport,
-    ReachableRefs, ReconcileOptions, ReconcileReport, RefKind, RefStrength, TransformPolicy,
-    TypedRef, CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED, CUSTOM_ENTITY_FLAG_INVALIDATED,
-    EXTENSIONS_MAGIC, EXTENSIONS_VERSION, EXTENSION_FLAG_STALE_BINDING, IDENTITY_TRANSFORM,
+    compute_hard_reachable_refs, compute_hard_reachable_refs_by_space, decode_extensions_chunk,
+    detect_stale_bindings, encode_extensions_chunk, purge_unreferenced_tables,
+    purge_unreferenced_tables_by_space, reconcile_extensions_on_save, verify_referential_integrity,
+    BindingKind, CustomEntityEnvelope, ExtensionRecord, ExtensionStore, IntegrityIssue,
+    OnDeletePolicy, OnTargetModifyPolicy, PurgeReport, ReachableRefs, ReconcileOptions,
+    ReconcileReport, RefKind, RefStrength, TransformPolicy, TypedRef,
+    CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED, CUSTOM_ENTITY_FLAG_INVALIDATED, EXTENSIONS_MAGIC,
+    EXTENSIONS_VERSION, EXTENSION_FLAG_STALE_BINDING, IDENTITY_TRANSFORM,
 };
 pub use hash::{verify_xxh3_64, xxh3_64};
 pub use limits::{

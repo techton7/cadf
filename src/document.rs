@@ -10,7 +10,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use crate::codec::{decode_chunk_payload, encode_chunk_payload};
+use crate::codec::decode_chunk_payload;
 use crate::container::{
     select_active_superblock, ChunkEntry, ChunkFlags, ChunkKind, ChunkSource, CodecId,
     ContainerReader, SuperblockFlags, SuperblockSlot, Toc, SUPERBLOCK_SLOT_LEN,
@@ -19,7 +19,7 @@ use crate::container::{
 use crate::error::{Error, Result};
 use crate::extensions::{
     decode_extensions_chunk, detect_stale_bindings, encode_extensions_chunk,
-    purge_unreferenced_tables, reconcile_extensions_on_save, verify_referential_integrity,
+    purge_unreferenced_tables_by_space, reconcile_extensions_on_save, verify_referential_integrity,
     BindingKind, CustomEntityEnvelope, ExtensionRecord, ExtensionStore, IntegrityIssue,
     PurgeReport, ReconcileOptions, ReconcileReport,
 };
@@ -101,9 +101,19 @@ const fn space_id_from_spatial_index_chunk_id(chunk_id: u64) -> Option<SpaceId> 
     }
 }
 
+/// Provenance record for a chunk decoded from a previous container, enabling zero-recompression
+/// verbatim chunk reuse on subsequent saves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkProvenance {
+    /// Original TOC directory entry from the source container.
+    pub entry: ChunkEntry,
+    /// `xxHash3-64` digest of the decoded uncompressed chunk bytes.
+    pub uncompressed_hash: u64,
+}
+
 /// High-level in-memory CADF v0.1 document aggregating strings, metadata, core tables,
 /// per-space core entities, extensions, authoritative blobs, and disposable caches.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Document {
     /// Interned UTF-8 symbol pool.
     pub strings: StringPool,
@@ -119,6 +129,20 @@ pub struct Document {
     pub blobs: BTreeMap<u64, Vec<u8>>,
     /// Disposable cache payloads (thumbnails, previews) excluded from canonical diffs.
     pub disposable_caches: BTreeMap<u64, Vec<u8>>,
+    /// Source chunk provenance populated on [`Document::open`] for zero-recompression verbatim reuse.
+    pub source_provenance: BTreeMap<u64, ChunkProvenance>,
+}
+
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        self.strings == other.strings
+            && self.metadata == other.metadata
+            && self.tables == other.tables
+            && self.spaces == other.spaces
+            && self.extensions == other.extensions
+            && self.blobs == other.blobs
+            && self.disposable_caches == other.disposable_caches
+    }
 }
 
 struct BuiltChunk {
@@ -163,11 +187,11 @@ impl Document {
         Ok(report)
     }
 
-    /// Runs `PURGE` over [`CoreTables`], retaining all table entries reachable from live core
-    /// entities or `Hard` references in unknown extensions.
+    /// Runs space-aware `PURGE` over [`CoreTables`], seeding core reachability from layout spaces
+    /// rather than unreferenced block definition spaces while retaining all table entries reachable
+    /// from live layout entities or `Hard` references in unknown extensions.
     pub fn purge(&mut self) -> PurgeReport {
-        let core_entities = self.all_core_entities();
-        purge_unreferenced_tables(&mut self.tables, &core_entities, &self.extensions)
+        purge_unreferenced_tables_by_space(&mut self.tables, &self.spaces, &self.extensions)
     }
 
     /// Encodes this [`Document`] into a canonical deterministic `.cadf` byte vector using
@@ -243,19 +267,18 @@ impl Document {
         writer.set_extensions(built.extensions_used, built.extensions_required);
 
         for chunk in &built.chunks {
-            let can_reuse = if let Some(prev_entry) = prev.chunk_entry(chunk.chunk_id) {
-                if prev_entry.kind == chunk.kind
+            let can_reuse = if let (Some(prev_entry), Some(prov)) = (
+                prev.chunk_entry(chunk.chunk_id),
+                self.source_provenance.get(&chunk.chunk_id),
+            ) {
+                prev_entry.kind == chunk.kind
                     && prev_entry.flags == chunk.flags
                     && prev_entry.codec_id == codec
                     && prev_entry.uncompressed_len == chunk.data.len() as u64
                     && prev_entry.dependencies == chunk.dependencies
-                {
-                    let encoded = encode_chunk_payload(codec, &chunk.data, 1)?;
-                    encoded.len() as u64 == prev_entry.compressed_len
-                        && xxh3_64(&encoded) == prev_entry.checksum
-                } else {
-                    false
-                }
+                    && prov.entry.checksum == prev_entry.checksum
+                    && prov.entry.compressed_len == prev_entry.compressed_len
+                    && prov.uncompressed_hash == xxh3_64(&chunk.data)
             } else {
                 false
             };
@@ -333,6 +356,13 @@ impl Document {
 
         for entry in &chunks {
             let payload = reader.read_decoded_chunk(entry.chunk_id)?;
+            doc.source_provenance.insert(
+                entry.chunk_id,
+                ChunkProvenance {
+                    entry: entry.clone(),
+                    uncompressed_hash: xxh3_64(&payload),
+                },
+            );
             match entry.kind {
                 ChunkKind::Strings => {
                     if saw_strings {
@@ -1237,7 +1267,7 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
         }
     }
 
-    // Verify all Tier 1 local tiles are indexed in an R-tree when any R-tree exists for their space.
+    // Verify all Tier 1 local tiles are indexed in an R-tree.
     let mut oversized_by_space: BTreeMap<SpaceId, Vec<(Aabb3, LayerSummary)>> = BTreeMap::new();
     for (&tile_chunk_id, tile) in &decoded_tiles {
         match tile.header.tier {
@@ -1248,7 +1278,7 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
                     .push((tile.header.aabb, tile.header.layer_summary.clone()));
             }
             SpatialTier::LocalHilbert => {
-                if !decoded_rtrees.is_empty() && !indexed_tile_chunks.contains(&tile_chunk_id) {
+                if !indexed_tile_chunks.contains(&tile_chunk_id) {
                     report.push_error(
                         "unindexed_local_tile",
                         format!(
@@ -1341,6 +1371,26 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
     }
 
     for env in &ext_store.custom_entities {
+        if seen_core_entity_ids.contains(&env.entity_id) {
+            report.push_error(
+                "core_custom_entity_id_collision",
+                format!(
+                    "CustomEntityEnvelope {} collides with an existing core entity_id",
+                    env.entity_id.0
+                ),
+            );
+        }
+        if let Some(proxy_chunk_id) = env.proxy_geometry_ref {
+            if !toc_chunk_ids.contains(&proxy_chunk_id) {
+                report.push_error(
+                    "custom_entity_missing_proxy_chunk",
+                    format!(
+                        "CustomEntityEnvelope {} references missing proxy_geometry_ref chunk {}",
+                        env.entity_id.0, proxy_chunk_id
+                    ),
+                );
+            }
+        }
         let covered_by_rtree = rtree_leaves_by_space
             .get(&env.space_id)
             .is_some_and(|leaves| {
@@ -1666,36 +1716,40 @@ pub fn doctor_container<S: ChunkSource>(source: &S, limits: Limits) -> DoctorRep
                                     &limits,
                                     &mut budget,
                                 ) {
-                                    let mut ranges: Vec<(u64, u64)> =
-                                        Vec::with_capacity(toc.chunks.len());
-                                    for c in &toc.chunks {
-                                        if c.flags.is_disposable() {
-                                            disposable_chunk_count += 1;
-                                            disposable_bytes =
-                                                disposable_bytes.saturating_add(c.compressed_len);
+                                    if let Ok(mut ranges) =
+                                        try_vec_with_capacity::<(u64, u64)>(toc.chunks.len())
+                                    {
+                                        for c in &toc.chunks {
+                                            if c.flags.is_disposable() {
+                                                disposable_chunk_count += 1;
+                                                disposable_bytes = disposable_bytes
+                                                    .saturating_add(c.compressed_len);
+                                            }
+                                            ranges.push((
+                                                c.offset,
+                                                c.offset.saturating_add(c.compressed_len),
+                                            ));
                                         }
-                                        ranges.push((
-                                            c.offset,
-                                            c.offset.saturating_add(c.compressed_len),
-                                        ));
-                                    }
-                                    ranges.sort_unstable_by_key(|&(start, _)| start);
-                                    let mut cursor = SUPERBLOCK_TOTAL_LEN as u64;
-                                    for (start, end) in ranges {
-                                        // Allow up to 7 bytes of 8-byte alignment padding before each chunk.
-                                        let aligned = (cursor.saturating_add(7)) & !7u64;
-                                        if start > aligned {
-                                            dead_bytes = dead_bytes.saturating_add(start - aligned);
+                                        ranges.sort_unstable_by_key(|&(start, _)| start);
+                                        let mut cursor = SUPERBLOCK_TOTAL_LEN as u64;
+                                        for (start, end) in ranges {
+                                            // Allow up to 7 bytes of 8-byte alignment padding before each chunk.
+                                            let aligned = (cursor.saturating_add(7)) & !7u64;
+                                            if start > aligned {
+                                                dead_bytes =
+                                                    dead_bytes.saturating_add(start - aligned);
+                                            }
+                                            cursor = end;
                                         }
-                                        cursor = end;
-                                    }
-                                    let aligned_toc = (cursor.saturating_add(7)) & !7u64;
-                                    if sb.toc_offset > aligned_toc {
-                                        dead_bytes =
-                                            dead_bytes.saturating_add(sb.toc_offset - aligned_toc);
-                                    }
-                                    if file_len > toc_end {
-                                        dead_bytes = dead_bytes.saturating_add(file_len - toc_end);
+                                        let aligned_toc = (cursor.saturating_add(7)) & !7u64;
+                                        if sb.toc_offset > aligned_toc {
+                                            dead_bytes = dead_bytes
+                                                .saturating_add(sb.toc_offset - aligned_toc);
+                                        }
+                                        if file_len > toc_end {
+                                            dead_bytes =
+                                                dead_bytes.saturating_add(file_len - toc_end);
+                                        }
                                     }
                                 }
                             }

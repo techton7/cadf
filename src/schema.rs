@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 
+use crate::codec::{byte_stream_split_f64, byte_stream_unsplit_f64};
 use crate::error::{Error, Result};
 use crate::hash::xxh3_64;
 use crate::limits::{
@@ -1495,26 +1496,16 @@ pub fn encode_tile_entities(entities: &[Entity]) -> Result<Vec<u8>> {
         out.extend_from_slice(&n[2].to_le_bytes());
     }
 
-    // 2D Planar SoA coordinate pool (xs_2d, ys_2d — zero z column)
+    // 2D Planar SoA coordinate pool (8-lane ByteStreamSplit xs_2d, ys_2d — zero z column)
     out.extend_from_slice(&count_2d.to_le_bytes());
-    for &x in &xs_2d {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    for &y in &ys_2d {
-        out.extend_from_slice(&y.to_le_bytes());
-    }
+    out.extend_from_slice(&byte_stream_split_f64(&xs_2d)?);
+    out.extend_from_slice(&byte_stream_split_f64(&ys_2d)?);
 
-    // 3D SoA coordinate pool (xs_3d, ys_3d, zs_3d)
+    // 3D SoA coordinate pool (8-lane ByteStreamSplit xs_3d, ys_3d, zs_3d)
     out.extend_from_slice(&count_3d.to_le_bytes());
-    for &x in &xs_3d {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    for &y in &ys_3d {
-        out.extend_from_slice(&y.to_le_bytes());
-    }
-    for &z in &zs_3d {
-        out.extend_from_slice(&z.to_le_bytes());
-    }
+    out.extend_from_slice(&byte_stream_split_f64(&xs_3d)?);
+    out.extend_from_slice(&byte_stream_split_f64(&ys_3d)?);
+    out.extend_from_slice(&byte_stream_split_f64(&zs_3d)?);
 
     // Per-entity scalar/topology descriptors
     push_u32(&mut out, descriptors.len())?;
@@ -1647,7 +1638,7 @@ pub fn decode_tile_entities(
         extrusions[ent_idx] = Some([ext_nx[k], ext_ny[k], ext_nz[k]]);
     }
 
-    // 2D Planar coordinate pool
+    // 2D Planar coordinate pool (8-lane ByteStreamSplit)
     let count_2d = try_u64_to_usize(u64::from(cursor.read_u32()?))?;
     if count_2d > MAX_TILE_VERTICES {
         return Err(Error::BudgetExceeded {
@@ -1657,17 +1648,18 @@ pub fn decode_tile_entities(
         });
     }
     let _ = checked_mul_usize(count_2d, 16)?;
+    let bytes_2d = checked_mul_usize(count_2d, 8)?;
     budget.pay(count_2d as u64)?;
-    let mut xs_2d = try_vec_with_capacity::<f64>(count_2d)?;
-    for _ in 0..count_2d {
-        xs_2d.push(cursor.read_finite_f64("coord_2d.x")?);
+    let xs_2d = byte_stream_unsplit_f64(cursor.read_slice(bytes_2d)?)?;
+    for &v in &xs_2d {
+        validate_finite_f64(v, "coord_2d.x")?;
     }
-    let mut ys_2d = try_vec_with_capacity::<f64>(count_2d)?;
-    for _ in 0..count_2d {
-        ys_2d.push(cursor.read_finite_f64("coord_2d.y")?);
+    let ys_2d = byte_stream_unsplit_f64(cursor.read_slice(bytes_2d)?)?;
+    for &v in &ys_2d {
+        validate_finite_f64(v, "coord_2d.y")?;
     }
 
-    // 3D coordinate pool
+    // 3D coordinate pool (8-lane ByteStreamSplit)
     let count_3d = try_u64_to_usize(u64::from(cursor.read_u32()?))?;
     if count_3d > MAX_TILE_VERTICES {
         return Err(Error::BudgetExceeded {
@@ -1677,18 +1669,19 @@ pub fn decode_tile_entities(
         });
     }
     let _ = checked_mul_usize(count_3d, 24)?;
+    let bytes_3d = checked_mul_usize(count_3d, 8)?;
     budget.pay(count_3d as u64)?;
-    let mut xs_3d = try_vec_with_capacity::<f64>(count_3d)?;
-    for _ in 0..count_3d {
-        xs_3d.push(cursor.read_finite_f64("coord_3d.x")?);
+    let xs_3d = byte_stream_unsplit_f64(cursor.read_slice(bytes_3d)?)?;
+    for &v in &xs_3d {
+        validate_finite_f64(v, "coord_3d.x")?;
     }
-    let mut ys_3d = try_vec_with_capacity::<f64>(count_3d)?;
-    for _ in 0..count_3d {
-        ys_3d.push(cursor.read_finite_f64("coord_3d.y")?);
+    let ys_3d = byte_stream_unsplit_f64(cursor.read_slice(bytes_3d)?)?;
+    for &v in &ys_3d {
+        validate_finite_f64(v, "coord_3d.y")?;
     }
-    let mut zs_3d = try_vec_with_capacity::<f64>(count_3d)?;
-    for _ in 0..count_3d {
-        zs_3d.push(cursor.read_finite_f64("coord_3d.z")?);
+    let zs_3d = byte_stream_unsplit_f64(cursor.read_slice(bytes_3d)?)?;
+    for &v in &zs_3d {
+        validate_finite_f64(v, "coord_3d.z")?;
     }
 
     let desc_len = try_u64_to_usize(u64::from(cursor.read_u32()?))?;

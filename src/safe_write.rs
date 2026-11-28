@@ -94,7 +94,15 @@ pub fn safe_write(
     data: &[u8],
     options: &SafeWriteOptions<'_>,
 ) -> Result<()> {
-    let target = target.as_ref();
+    safe_write_inner(target.as_ref(), data, options, None)
+}
+
+fn safe_write_inner(
+    target: &Path,
+    data: &[u8],
+    options: &SafeWriteOptions<'_>,
+    mut on_after_chunk: Option<&mut dyn FnMut(usize)>,
+) -> Result<()> {
     if is_cancelled(options.cancel) {
         return Err(Error::Cancelled);
     }
@@ -121,7 +129,7 @@ pub fn safe_write(
     }
 
     // Write in 1 MiB chunks, checking cooperative cancellation before every chunk.
-    for chunk in data.chunks(SAFE_WRITE_CHUNK_BYTES) {
+    for (chunk_idx, chunk) in data.chunks(SAFE_WRITE_CHUNK_BYTES).enumerate() {
         if is_cancelled(options.cancel) {
             drop(temp_file);
             let _ = fs::remove_file(&temp_path);
@@ -131,6 +139,9 @@ pub fn safe_write(
             drop(temp_file);
             let _ = fs::remove_file(&temp_path);
             return Err(Error::Io(err));
+        }
+        if let Some(cb) = on_after_chunk.as_deref_mut() {
+            cb(chunk_idx);
         }
     }
 
@@ -476,6 +487,51 @@ mod tests {
             reader_bak.read_decoded_chunk(1).expect("read .bak"),
             b"first-save"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_write_cancellation_after_first_chunk_cleans_temp_and_preserves_target() {
+        let dir = make_test_dir("mid_write_cancel");
+        let target = dir.join("large.cadf");
+
+        let v1 = build_snapshot_bytes(b"intact-before-mid-cancel");
+        safe_write(&target, &v1, &SafeWriteOptions::default()).expect("write v1");
+
+        let token = CancelToken::new();
+        let mut chunks_written = 0usize;
+        let v2 = vec![0x77u8; SAFE_WRITE_CHUNK_BYTES * 2 + 4096];
+
+        let mut on_chunk = |idx: usize| {
+            chunks_written += 1;
+            if idx == 0 {
+                token.cancel();
+            }
+        };
+
+        let err = safe_write_inner(
+            &target,
+            &v2,
+            &SafeWriteOptions {
+                cancel: Some(token.as_atomic()),
+                create_backup: false,
+                crash_at: None,
+            },
+            Some(&mut on_chunk),
+        )
+        .expect_err("mid-write cancellation must return Error::Cancelled");
+
+        assert!(matches!(err, Error::Cancelled));
+        assert_eq!(chunks_written, 1, "should stop immediately after chunk 0");
+        assert_eq!(fs::read(&target).expect("read target"), v1);
+
+        let tmp_count = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".cadf.tmp"))
+            .count();
+        assert_eq!(tmp_count, 0, "sibling temp file must be unlinked");
 
         let _ = fs::remove_dir_all(&dir);
     }
