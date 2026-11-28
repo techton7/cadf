@@ -1142,6 +1142,56 @@ impl<S: ChunkSource> ContainerReader<S> {
         Ok(buf)
     }
 
+    /// Reads and decodes the payload for `chunk_id`, verifying checksums, TOCTOU stability,
+    /// decompression bomb bounds, cumulative hydration budget, and CPU work budget.
+    pub fn read_decoded_chunk(&mut self, chunk_id: u64) -> Result<Vec<u8>> {
+        let (codec_id, compressed_len, uncompressed_len) = {
+            let entry = self
+                .chunk_entry(chunk_id)
+                .ok_or(Error::ChunkNotFound(chunk_id))?;
+            (entry.codec_id, entry.compressed_len, entry.uncompressed_len)
+        };
+
+        if uncompressed_len > self.limits.max_chunk_uncompressed_len {
+            return Err(Error::BudgetExceeded {
+                resource: "chunk_uncompressed_len",
+                limit: self.limits.max_chunk_uncompressed_len,
+                requested: uncompressed_len,
+            });
+        }
+
+        // Ensure cumulative hydrated bytes also accounts for expanded payload size.
+        let extra_uncompressed = uncompressed_len.saturating_sub(compressed_len);
+        let projected_total = checked_add_u64(
+            checked_add_u64(self.hydrated_bytes, compressed_len)?,
+            extra_uncompressed,
+        )?;
+        if projected_total > self.limits.max_hydrated_bytes {
+            return Err(Error::BudgetExceeded {
+                resource: "hydrated_bytes",
+                limit: self.limits.max_hydrated_bytes,
+                requested: projected_total,
+            });
+        }
+
+        let raw = self.read_raw_chunk(chunk_id)?;
+        let decoded = crate::codec::decode_chunk_payload(
+            codec_id,
+            &raw,
+            uncompressed_len,
+            &self.limits,
+            &mut self.work_budget,
+        )?;
+        self.hydrated_bytes = checked_add_u64(self.hydrated_bytes, extra_uncompressed)?;
+        Ok(decoded)
+    }
+
+    /// Returns a shared reference to the underlying [`ChunkSource`].
+    #[must_use]
+    pub const fn source(&self) -> &S {
+        &self.source
+    }
+
     /// Consumes the reader and returns the underlying [`ChunkSource`].
     #[must_use]
     pub fn into_source(self) -> S {

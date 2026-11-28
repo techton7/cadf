@@ -67,6 +67,8 @@ pub enum Error {
     },
     /// Requested chunk identifier does not exist in the container TOC.
     ChunkNotFound(u64),
+    /// Operation was cooperatively cancelled before completion.
+    Cancelled,
     /// Underlying standard I/O error.
     #[cfg(feature = "std")]
     Io(std::io::Error),
@@ -132,6 +134,9 @@ impl fmt::Display for Error {
             }
             Self::ChunkNotFound(chunk_id) => {
                 write!(f, "chunk id {chunk_id} not found in table of contents")
+            }
+            Self::Cancelled => {
+                write!(f, "operation was cancelled")
             }
             #[cfg(feature = "std")]
             Self::Io(err) => write!(f, "I/O error: {err}"),

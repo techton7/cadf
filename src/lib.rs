@@ -16,13 +16,21 @@
 
 extern crate alloc;
 
+pub mod codec;
 pub mod container;
 pub mod error;
 pub mod hash;
 pub mod limits;
+#[cfg(feature = "std")]
+pub mod safe_write;
+pub mod writer;
 
 use core::fmt;
 
+pub use codec::{
+    byte_stream_split, byte_stream_split_f64, byte_stream_unsplit, byte_stream_unsplit_f64,
+    decode_chunk_payload, encode_chunk_payload,
+};
 #[cfg(feature = "std")]
 pub use container::FileSource;
 pub use container::{
@@ -36,6 +44,9 @@ pub use limits::{
     checked_add_u64, checked_mul_bounded, checked_mul_usize, try_alloc_zeroed_bytes,
     try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget,
 };
+#[cfg(feature = "std")]
+pub use safe_write::{safe_write, CancelToken, CrashPoint, SafeWriteOptions};
+pub use writer::{ChunkInput, SnapshotWriteOptions, SnapshotWriter, WriteStats};
 
 /// Four-byte magic prefix identifying a `.cadf` binary container.
 pub const MAGIC: [u8; 4] = *b"CADF";
