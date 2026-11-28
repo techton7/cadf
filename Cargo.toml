@@ -12,4 +12,9 @@ keywords = ["cad", "cadf", "file-format", "geometry", "drafting"]
 categories = ["encoding", "graphics", "data-structures"]
 exclude = ["/.ah"]
 
+[features]
+default = ["std"]
+std = []
+
 [dependencies]
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64"] }
