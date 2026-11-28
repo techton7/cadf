@@ -20,6 +20,9 @@ pub mod container;
 pub mod error;
 pub mod hash;
 pub mod limits;
+pub mod schema;
+pub mod spatial;
+pub mod tables;
 
 use core::fmt;
 
@@ -35,6 +38,23 @@ pub use hash::{verify_xxh3_64, xxh3_64};
 pub use limits::{
     checked_add_u64, checked_mul_bounded, checked_mul_usize, try_alloc_zeroed_bytes,
     try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget,
+};
+pub use schema::{
+    canonical_geometry_fingerprint, decode_tile_entities, encode_tile_entities, Aabb3, CommonProps,
+    Entity, EntityGeometry, EntityId, EntityKind, HatchLoop, IdGenerator, DEFAULT_EXTRUSION_NORMAL,
+    ENTITY_FLAG_BY_BLOCK, ENTITY_FLAG_BY_LAYER, ENTITY_FLAG_VISIBLE, ENTITY_TILE_MAGIC,
+    ENTITY_TILE_VERSION, MAX_SPLINE_DEGREE,
+};
+pub use spatial::{
+    merge_visible_tiles, partition_space_entities, xy_to_hilbert, LayerSummary, PackedRTree,
+    PartitionConfig, PartitionedSpace, RTreeLeafEntry, SpatialTier, SpatialTile, SpatialTileHeader,
+    DEFAULT_OVERSIZED_MULTIPLIER, DEFAULT_TARGET_TILE_ENTITIES, RTREE_BRANCHING_FACTOR,
+    RTREE_MAGIC, SPATIAL_SCHEMA_VERSION, SPATIAL_TILE_MAGIC,
+};
+pub use tables::{
+    BlockDefinition, BlockId, Color, CoreTables, Layer, LayerFlags, LayerId, Layout, LayoutKind,
+    Linetype, LinetypeId, Metadata, SpaceId, StringId, StringPool, TextStyle, TextStyleId, Units,
+    METADATA_MAGIC, STRINGS_MAGIC, TABLES_MAGIC, TABLE_CHUNK_VERSION,
 };
 
 /// Four-byte magic prefix identifying a `.cadf` binary container.
