@@ -1500,10 +1500,22 @@ mod tests {
         let dst_final = unsafe { Box::from_raw(dst_handle) }.doc;
 
         // Verify remapped IDs on CustomEntityEnvelope and ExtensionRecord.
-        assert_eq!(dst_final.extensions.custom_entities[0].layer_id, LayerId(25));
-        assert_eq!(dst_final.extensions.custom_entities[0].space_id, SpaceId(41));
-        assert_eq!(dst_final.extensions.custom_entities[0].refs[0].target_id, 25);
-        assert_eq!(dst_final.extensions.custom_entities[0].refs[1].target_id, 50);
+        assert_eq!(
+            dst_final.extensions.custom_entities[0].layer_id,
+            LayerId(25)
+        );
+        assert_eq!(
+            dst_final.extensions.custom_entities[0].space_id,
+            SpaceId(41)
+        );
+        assert_eq!(
+            dst_final.extensions.custom_entities[0].refs[0].target_id,
+            25
+        );
+        assert_eq!(
+            dst_final.extensions.custom_entities[0].refs[1].target_id,
+            50
+        );
         assert_eq!(dst_final.extensions.records[0].refs[0].target_id, 25);
         assert_eq!(dst_final.extensions.records[0].refs[1].target_id, 10);
         assert_eq!(dst_final.extensions.records[0].refs[2].target_id, 30);
@@ -1525,6 +1537,10 @@ mod tests {
             &SemanticDiffOptions::default(),
         )
         .unwrap();
-        assert!(drep.is_empty(), "expected 0 semantic diffs, got {:?}", drep.entries);
+        assert!(
+            drep.is_empty(),
+            "expected 0 semantic diffs, got {:?}",
+            drep.entries
+        );
     }
 }

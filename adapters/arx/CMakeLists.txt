@@ -136,9 +136,15 @@ elseif(WIN32)
 
         target_compile_definitions(cadf_adapter PRIVATE
             CAD_TARGET_ARX
+            WIN32
+            _WIN64
+            _WINDOWS
+            _ADESK_WINDOWS_
             UNICODE
             _UNICODE
-            _WIN64
+            _NATIVE_WCHAR_T_DEFINED
+            NOMINMAX
+            ACDB_EXT
             ACRXAPP
         )
         target_include_directories(cadf_adapter PRIVATE
@@ -175,15 +181,21 @@ elseif(WIN32)
 
         target_compile_definitions(cadf_adapter PRIVATE
             CAD_TARGET_BRX
+            WIN32
+            _WIN64
+            _WINDOWS
             UNICODE
             _UNICODE
-            _WIN64
             _ACRXAPP
             BRX_APP
             __BRXTARGET=25
+            NOMINMAX
         )
-        target_include_directories(cadf_adapter PRIVATE "${BRX_SDK_DIR}/inc")
-        target_link_directories(cadf_adapter PRIVATE "${BRX_SDK_DIR}/lib-x64")
+        target_include_directories(cadf_adapter PRIVATE
+            "${BRX_SDK_DIR}/inc"
+            "${BRX_SDK_DIR}/inc64"
+        )
+        target_link_directories(cadf_adapter PRIVATE "${BRX_SDK_DIR}/lib64")
         target_link_options(cadf_adapter PRIVATE /EXPORT:acrxEntryPoint)
         target_link_libraries(cadf_adapter PRIVATE
             "${CADF_FFI_LIB}"

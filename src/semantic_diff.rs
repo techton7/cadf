@@ -1110,7 +1110,9 @@ fn common_props_equal(
     if ctx_l.layer_name(a.layer_id) != ctx_r.layer_name(b.layer_id) {
         return false;
     }
-    if a.flags != b.flags
+    let inherit_hint_mask =
+        crate::schema::ENTITY_FLAG_BY_LAYER | crate::schema::ENTITY_FLAG_BY_BLOCK;
+    if (a.flags & !inherit_hint_mask) != (b.flags & !inherit_hint_mask)
         || a.color != b.color
         || a.lineweight != b.lineweight
         || a.transparency != b.transparency

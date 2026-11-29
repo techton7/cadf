@@ -440,14 +440,13 @@ bool upsert_linetypes(AcDbDatabase* db, const CadfDoc* doc, ImportTables& tables
         AcDbObjectId rec_id;
         if (tbl->getAt(name_w.c_str(), rec_id) == Acad::eOk && !rec_id.isNull()) {
             tables.linetypes[info.id] = rec_id;
-            if (!iequals_ascii(name_sv, "Continuous") &&
-                !iequals_ascii(name_sv, "ByLayer") &&
-                !iequals_ascii(name_sv, "ByBlock")) {
+            if (!iequals_ascii(name_sv, "ByLayer") && !iequals_ascii(name_sv, "ByBlock")) {
                 AcDbObjectPointer<AcDbLinetypeTableRecord> rec(rec_id, AcDb::kForWrite);
                 if (rec.openStatus() == Acad::eOk) {
                     const auto desc_w = utf8_to_achar(sv_from_cadf(info.description));
                     rec->setComments(desc_w.c_str());
-                    if (info.dashes_len > 0 && info.dashes_ptr != nullptr) {
+                    if (!iequals_ascii(name_sv, "Continuous") &&
+                        info.dashes_len > 0 && info.dashes_ptr != nullptr) {
                         rec->setNumDashes(static_cast<int>(info.dashes_len));
                         double total_len = 0.0;
                         for (std::size_t d = 0; d < info.dashes_len; ++d) {
@@ -461,7 +460,7 @@ bool upsert_linetypes(AcDbDatabase* db, const CadfDoc* doc, ImportTables& tables
             continue;
         }
 
-        if (tbl->upgradeOpen() != Acad::eOk) {
+        if (!tbl->isWriteEnabled() && tbl->upgradeOpen() != Acad::eOk) {
             err = "failed to upgrade AcDbLinetypeTable for write";
             return false;
         }
@@ -529,7 +528,7 @@ bool upsert_text_styles(AcDbDatabase* db, const CadfDoc* doc, ImportTables& tabl
             continue;
         }
 
-        if (tbl->upgradeOpen() != Acad::eOk) {
+        if (!tbl->isWriteEnabled() && tbl->upgradeOpen() != Acad::eOk) {
             err = "failed to upgrade AcDbTextStyleTable for write";
             return false;
         }
@@ -603,7 +602,7 @@ bool upsert_layers(AcDbDatabase* db, const CadfDoc* doc, ImportTables& tables, s
             continue;
         }
 
-        if (tbl->upgradeOpen() != Acad::eOk) {
+        if (!tbl->isWriteEnabled() && tbl->upgradeOpen() != Acad::eOk) {
             err = "failed to upgrade AcDbLayerTable for write";
             return false;
         }
@@ -1101,7 +1100,7 @@ bool import_blocks_topo(AcDbDatabase* db,
             bt.acquire(raw_bt);
 
             if (bt->getAt(name_w.c_str(), btr_id) != Acad::eOk || btr_id.isNull()) {
-                if (bt->upgradeOpen() != Acad::eOk) {
+                if (!bt->isWriteEnabled() && bt->upgradeOpen() != Acad::eOk) {
                     err = "failed to upgrade AcDbBlockTable for write";
                     return false;
                 }
