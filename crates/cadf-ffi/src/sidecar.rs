@@ -1,8 +1,11 @@
 //! Typed extension/custom-entity/blob accessors and D2 Host-DB deterministic sidecar codec.
 
+use std::collections::BTreeMap;
+
 use cadf::{
-    decode_extensions_chunk, encode_extensions_chunk, verify_xxh3_64, xxh3_64, BindingKind,
-    ExtensionDecl, ExtensionRecord, Limits, WorkBudget,
+    decode_extensions_chunk, encode_extensions_chunk, verify_xxh3_64, xxh3_64, Aabb3, BindingKind,
+    BlockId, ExtensionDecl, ExtensionRecord, LayerId, LayoutKind, Limits, LinetypeId, RefKind,
+    SpaceId, TextStyleId, TypedRef, WorkBudget,
 };
 
 use crate::error::{CadfStatus, FfiError, FfiResult};
@@ -15,8 +18,14 @@ use crate::types::{
 
 /// Four-byte magic prefix for the deterministic D2 Host-DB sidecar blob.
 const SIDECAR_MAGIC: [u8; 4] = *b"CSDC";
-/// Wire version for the D2 Host-DB sidecar blob.
-const SIDECAR_VERSION: u16 = 1;
+/// Wire version for the D2 Host-DB sidecar blob (v2 adds table name maps & AABB/extents metadata).
+const SIDECAR_VERSION: u16 = 2;
+/// Space kind tag for `LayoutKind::ModelSpace` in v2 sidecar space maps.
+const SIDECAR_SPACE_MODEL: u8 = 0;
+/// Space kind tag for `LayoutKind::PaperSpace` in v2 sidecar space maps.
+const SIDECAR_SPACE_PAPER: u8 = 1;
+/// Space kind tag for `BlockDefinition` space in v2 sidecar space maps.
+const SIDECAR_SPACE_BLOCK: u8 = 2;
 
 // ---------------------------------------------------------------------------
 // Extension declarations
@@ -494,6 +503,11 @@ impl<'a> SidecarCursor<'a> {
         Ok(s)
     }
 
+    fn read_u8(&mut self) -> FfiResult<u8> {
+        let b = self.read_slice(1)?;
+        Ok(b[0])
+    }
+
     fn read_u16(&mut self) -> FfiResult<u16> {
         let b = self.read_slice(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
@@ -509,6 +523,104 @@ impl<'a> SidecarCursor<'a> {
         Ok(u64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
+    }
+
+    fn read_f64(&mut self) -> FfiResult<f64> {
+        let b = self.read_slice(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_str(&mut self, ctx: &str) -> FfiResult<String> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_slice(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| FfiError::new(CadfStatus::CadfErrFormat, format!("invalid UTF-8 {ctx}")))
+    }
+
+    fn read_aabb3(&mut self) -> FfiResult<Aabb3> {
+        let min = [self.read_f64()?, self.read_f64()?, self.read_f64()?];
+        let max = [self.read_f64()?, self.read_f64()?, self.read_f64()?];
+        Aabb3::new(min, max).map_err(FfiError::from)
+    }
+}
+
+fn write_str(body: &mut Vec<u8>, s: &str, ctx: &str) -> FfiResult<()> {
+    let len = u32::try_from(s.len())
+        .map_err(|_| FfiError::invalid_arg(format!("sidecar {ctx} exceeds u32")))?;
+    body.extend_from_slice(&len.to_le_bytes());
+    body.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn write_aabb3(body: &mut Vec<u8>, aabb: &Aabb3) {
+    for v in aabb.min {
+        body.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in aabb.max {
+        body.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn write_id_name_map(body: &mut Vec<u8>, entries: &[(u32, &str)], ctx: &str) -> FfiResult<()> {
+    let count = u32::try_from(entries.len())
+        .map_err(|_| FfiError::invalid_arg(format!("sidecar {ctx} count exceeds u32")))?;
+    body.extend_from_slice(&count.to_le_bytes());
+    for &(id, name) in entries {
+        body.extend_from_slice(&id.to_le_bytes());
+        write_str(body, name, ctx)?;
+    }
+    Ok(())
+}
+
+fn read_id_name_map(cur: &mut SidecarCursor<'_>, ctx: &str) -> FfiResult<Vec<(u32, String)>> {
+    let count = cur.read_u32()? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = cur.read_u32()?;
+        let name = cur.read_str(ctx)?;
+        out.push((id, name));
+    }
+    Ok(out)
+}
+
+fn is_zero_aabb(aabb: &Aabb3) -> bool {
+    aabb.min == [0.0, 0.0, 0.0] && aabb.max == [0.0, 0.0, 0.0]
+}
+
+fn remap_typed_refs(
+    refs: &mut [TypedRef],
+    layer_remap: &BTreeMap<u32, LayerId>,
+    linetype_remap: &BTreeMap<u32, LinetypeId>,
+    text_style_remap: &BTreeMap<u32, TextStyleId>,
+    block_remap: &BTreeMap<u32, BlockId>,
+) {
+    for r in refs {
+        match r.kind {
+            RefKind::Layer => {
+                if let Some(&new_id) = layer_remap.get(&(r.target_id as u32)) {
+                    r.target_id = u64::from(new_id.0);
+                }
+            }
+            RefKind::Linetype => {
+                if let Some(&new_id) = linetype_remap.get(&(r.target_id as u32)) {
+                    r.target_id = u64::from(new_id.0);
+                }
+            }
+            RefKind::TextStyle => {
+                if let Some(&new_id) = text_style_remap.get(&(r.target_id as u32)) {
+                    r.target_id = u64::from(new_id.0);
+                }
+            }
+            RefKind::BlockDef => {
+                if let Some(&new_id) = block_remap.get(&(r.target_id as u32)) {
+                    r.target_id = u64::from(new_id.0);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -573,14 +685,111 @@ pub unsafe extern "C" fn cadf_doc_export_sidecar_bytes(
             .map_err(|_| FfiError::invalid_arg("sidecar metadata properties exceed u32"))?;
         body.extend_from_slice(&prop_count.to_le_bytes());
         for (k, v) in props {
-            let klen = u32::try_from(k.len())
-                .map_err(|_| FfiError::invalid_arg("sidecar property key exceeds u32"))?;
-            let vlen = u32::try_from(v.len())
-                .map_err(|_| FfiError::invalid_arg("sidecar property value exceeds u32"))?;
-            body.extend_from_slice(&klen.to_le_bytes());
-            body.extend_from_slice(k.as_bytes());
-            body.extend_from_slice(&vlen.to_le_bytes());
-            body.extend_from_slice(v.as_bytes());
+            write_str(&mut body, k, "property key")?;
+            write_str(&mut body, v, "property value")?;
+        }
+
+        // v2 section: original table ID -> name maps and block/layout bounds for host-neutral remapping.
+        let mut layer_names: Vec<(u32, &str)> = inner
+            .tables
+            .layers
+            .iter()
+            .map(|l| (l.id.0, inner.strings.get(l.name).unwrap_or("")))
+            .collect();
+        layer_names.sort_unstable_by_key(|&(id, _)| id);
+        write_id_name_map(&mut body, &layer_names, "layer name")?;
+
+        let mut linetype_names: Vec<(u32, &str)> = inner
+            .tables
+            .linetypes
+            .iter()
+            .map(|lt| (lt.id.0, inner.strings.get(lt.name).unwrap_or("")))
+            .collect();
+        linetype_names.sort_unstable_by_key(|&(id, _)| id);
+        write_id_name_map(&mut body, &linetype_names, "linetype name")?;
+
+        let mut text_style_names: Vec<(u32, &str)> = inner
+            .tables
+            .text_styles
+            .iter()
+            .map(|ts| (ts.id.0, inner.strings.get(ts.name).unwrap_or("")))
+            .collect();
+        text_style_names.sort_unstable_by_key(|&(id, _)| id);
+        write_id_name_map(&mut body, &text_style_names, "text style name")?;
+
+        let mut block_names: Vec<(u32, &str)> = inner
+            .tables
+            .blocks
+            .iter()
+            .map(|b| (b.id.0, inner.strings.get(b.name).unwrap_or("")))
+            .collect();
+        block_names.sort_unstable_by_key(|&(id, _)| id);
+        write_id_name_map(&mut body, &block_names, "block name")?;
+
+        let mut space_names: Vec<(u32, u8, &str)> = Vec::new();
+        for layout in &inner.tables.layouts {
+            let kind = match layout.kind {
+                LayoutKind::ModelSpace => SIDECAR_SPACE_MODEL,
+                LayoutKind::PaperSpace => SIDECAR_SPACE_PAPER,
+            };
+            space_names.push((
+                layout.space_id.0,
+                kind,
+                inner.strings.get(layout.name).unwrap_or(""),
+            ));
+        }
+        for blk in &inner.tables.blocks {
+            space_names.push((
+                blk.space_id.0,
+                SIDECAR_SPACE_BLOCK,
+                inner.strings.get(blk.name).unwrap_or(""),
+            ));
+        }
+        space_names.sort_unstable_by_key(|&(id, kind, _)| (id, kind));
+        let space_count = u32::try_from(space_names.len())
+            .map_err(|_| FfiError::invalid_arg("sidecar space map count exceeds u32"))?;
+        body.extend_from_slice(&space_count.to_le_bytes());
+        for (sid, kind, name) in space_names {
+            body.extend_from_slice(&sid.to_le_bytes());
+            body.push(kind);
+            write_str(&mut body, name, "space name")?;
+        }
+
+        let mut block_aabbs: Vec<(&str, Aabb3)> = inner
+            .tables
+            .blocks
+            .iter()
+            .map(|b| (inner.strings.get(b.name).unwrap_or(""), b.local_aabb))
+            .collect();
+        block_aabbs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let blk_aabb_count = u32::try_from(block_aabbs.len())
+            .map_err(|_| FfiError::invalid_arg("sidecar block aabb count exceeds u32"))?;
+        body.extend_from_slice(&blk_aabb_count.to_le_bytes());
+        for (name, aabb) in block_aabbs {
+            write_str(&mut body, name, "block aabb name")?;
+            write_aabb3(&mut body, &aabb);
+        }
+
+        let mut layout_extents: Vec<(u8, &str, Aabb3)> = inner
+            .tables
+            .layouts
+            .iter()
+            .map(|l| {
+                let kind = match l.kind {
+                    LayoutKind::ModelSpace => SIDECAR_SPACE_MODEL,
+                    LayoutKind::PaperSpace => SIDECAR_SPACE_PAPER,
+                };
+                (kind, inner.strings.get(l.name).unwrap_or(""), l.extents)
+            })
+            .collect();
+        layout_extents.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let layout_ext_count = u32::try_from(layout_extents.len())
+            .map_err(|_| FfiError::invalid_arg("sidecar layout extents count exceeds u32"))?;
+        body.extend_from_slice(&layout_ext_count.to_le_bytes());
+        for (kind, name, extents) in layout_extents {
+            body.push(kind);
+            write_str(&mut body, name, "layout extents name")?;
+            write_aabb3(&mut body, &extents);
         }
 
         let checksum = xxh3_64(&body);
@@ -635,7 +844,7 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
             ));
         }
         let version = cur.read_u16()?;
-        if version != SIDECAR_VERSION {
+        if version != 1 && version != SIDECAR_VERSION {
             return Err(FfiError::new(
                 CadfStatus::CadfErrUnsupported,
                 format!("unsupported sidecar version: {version}"),
@@ -656,7 +865,7 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
         let ext_bytes = cur.read_slice(ext_len)?;
         let limits = Limits::default();
         let mut budget = WorkBudget::new(limits.max_work_units);
-        let decoded_ext =
+        let mut decoded_ext =
             decode_extensions_chunk(ext_bytes, &limits, &mut budget).map_err(FfiError::from)?;
 
         let blob_count = cur.read_u32()? as usize;
@@ -671,17 +880,51 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
         let prop_count = cur.read_u32()? as usize;
         let mut decoded_props = Vec::with_capacity(prop_count);
         for _ in 0..prop_count {
-            let klen = cur.read_u32()? as usize;
-            let kbytes = cur.read_slice(klen)?;
-            let vlen = cur.read_u32()? as usize;
-            let vbytes = cur.read_slice(vlen)?;
-            let kstr = std::str::from_utf8(kbytes).map_err(|_| {
-                FfiError::new(CadfStatus::CadfErrFormat, "invalid UTF-8 sidecar key")
-            })?;
-            let vstr = std::str::from_utf8(vbytes).map_err(|_| {
-                FfiError::new(CadfStatus::CadfErrFormat, "invalid UTF-8 sidecar value")
-            })?;
-            decoded_props.push((kstr.to_owned(), vstr.to_owned()));
+            let kstr = cur.read_str("sidecar key")?;
+            let vstr = cur.read_str("sidecar value")?;
+            decoded_props.push((kstr, vstr));
+        }
+
+        // Optional v2 metadata: table name maps and block/layout bounds.
+        let mut old_layers: Vec<(u32, String)> = Vec::new();
+        let mut old_linetypes: Vec<(u32, String)> = Vec::new();
+        let mut old_text_styles: Vec<(u32, String)> = Vec::new();
+        let mut old_blocks: Vec<(u32, String)> = Vec::new();
+        let mut old_spaces: Vec<(u32, u8, String)> = Vec::new();
+        let mut old_block_aabbs: Vec<(String, Aabb3)> = Vec::new();
+        let mut old_layout_extents: Vec<(u8, String, Aabb3)> = Vec::new();
+
+        if version >= 2 {
+            old_layers = read_id_name_map(&mut cur, "layer name")?;
+            old_linetypes = read_id_name_map(&mut cur, "linetype name")?;
+            old_text_styles = read_id_name_map(&mut cur, "text style name")?;
+            old_blocks = read_id_name_map(&mut cur, "block name")?;
+
+            let space_count = cur.read_u32()? as usize;
+            old_spaces.reserve(space_count);
+            for _ in 0..space_count {
+                let sid = cur.read_u32()?;
+                let kind = cur.read_u8()?;
+                let name = cur.read_str("space name")?;
+                old_spaces.push((sid, kind, name));
+            }
+
+            let blk_aabb_count = cur.read_u32()? as usize;
+            old_block_aabbs.reserve(blk_aabb_count);
+            for _ in 0..blk_aabb_count {
+                let name = cur.read_str("block aabb name")?;
+                let aabb = cur.read_aabb3()?;
+                old_block_aabbs.push((name, aabb));
+            }
+
+            let layout_ext_count = cur.read_u32()? as usize;
+            old_layout_extents.reserve(layout_ext_count);
+            for _ in 0..layout_ext_count {
+                let kind = cur.read_u8()?;
+                let name = cur.read_str("layout extents name")?;
+                let extents = cur.read_aabb3()?;
+                old_layout_extents.push((kind, name, extents));
+            }
         }
 
         if cur.remaining() != 0 {
@@ -694,6 +937,244 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
         // Apply atomically to `doc` after full validation.
         // SAFETY: `doc` is non-null.
         let inner = unsafe { &mut (*doc).doc };
+
+        if version >= 2 {
+            // 1. Restore canonical linetype casing when `doc` has a case-insensitive match
+            //    (e.g., "Continuous" -> "CONTINUOUS").
+            let mut lt_renames: Vec<(usize, String)> = Vec::new();
+            for (idx, lt) in inner.tables.linetypes.iter().enumerate() {
+                if let Some(cur_name) = inner.strings.get(lt.name) {
+                    let exact = old_linetypes.iter().any(|(_, n)| n == cur_name);
+                    if !exact {
+                        if let Some((_, canonical)) = old_linetypes
+                            .iter()
+                            .find(|(_, n)| n.eq_ignore_ascii_case(cur_name))
+                        {
+                            lt_renames.push((idx, canonical.clone()));
+                        }
+                    }
+                }
+            }
+            for (idx, canonical) in lt_renames {
+                let new_sid = inner.strings.intern(&canonical).map_err(FfiError::from)?;
+                inner.tables.linetypes[idx].name = new_sid;
+            }
+
+            // 2. Build old-ID -> new-ID remapping tables by canonical name (with ASCII
+            //    case-insensitive fallback for built-ins like "Continuous"/"Standard"/"Model").
+            let mut layer_remap: BTreeMap<u32, LayerId> = BTreeMap::new();
+            for (old_id, name) in &old_layers {
+                let found = inner
+                    .tables
+                    .layers
+                    .iter()
+                    .find(|l| inner.strings.get(l.name) == Some(name.as_str()))
+                    .or_else(|| {
+                        inner.tables.layers.iter().find(|l| {
+                            inner
+                                .strings
+                                .get(l.name)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        })
+                    });
+                if let Some(l) = found {
+                    layer_remap.insert(*old_id, l.id);
+                }
+            }
+
+            let mut linetype_remap: BTreeMap<u32, LinetypeId> = BTreeMap::new();
+            for (old_id, name) in &old_linetypes {
+                let found = inner
+                    .tables
+                    .linetypes
+                    .iter()
+                    .find(|lt| inner.strings.get(lt.name) == Some(name.as_str()))
+                    .or_else(|| {
+                        inner.tables.linetypes.iter().find(|lt| {
+                            inner
+                                .strings
+                                .get(lt.name)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        })
+                    });
+                if let Some(lt) = found {
+                    linetype_remap.insert(*old_id, lt.id);
+                }
+            }
+
+            let mut text_style_remap: BTreeMap<u32, TextStyleId> = BTreeMap::new();
+            for (old_id, name) in &old_text_styles {
+                let found = inner
+                    .tables
+                    .text_styles
+                    .iter()
+                    .find(|ts| inner.strings.get(ts.name) == Some(name.as_str()))
+                    .or_else(|| {
+                        inner.tables.text_styles.iter().find(|ts| {
+                            inner
+                                .strings
+                                .get(ts.name)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        })
+                    });
+                if let Some(ts) = found {
+                    text_style_remap.insert(*old_id, ts.id);
+                }
+            }
+
+            let mut block_remap: BTreeMap<u32, BlockId> = BTreeMap::new();
+            for (old_id, name) in &old_blocks {
+                let found = inner
+                    .tables
+                    .blocks
+                    .iter()
+                    .find(|b| inner.strings.get(b.name) == Some(name.as_str()))
+                    .or_else(|| {
+                        inner.tables.blocks.iter().find(|b| {
+                            inner
+                                .strings
+                                .get(b.name)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        })
+                    });
+                if let Some(b) = found {
+                    block_remap.insert(*old_id, b.id);
+                }
+            }
+
+            let mut space_remap: BTreeMap<u32, SpaceId> = BTreeMap::new();
+            for (old_sid, kind, name) in &old_spaces {
+                let matched_sid = match *kind {
+                    SIDECAR_SPACE_MODEL => inner
+                        .tables
+                        .layouts
+                        .iter()
+                        .find(|l| {
+                            l.kind == LayoutKind::ModelSpace
+                                && inner.strings.get(l.name) == Some(name.as_str())
+                        })
+                        .or_else(|| {
+                            inner.tables.layouts.iter().find(|l| {
+                                l.kind == LayoutKind::ModelSpace
+                                    && inner
+                                        .strings
+                                        .get(l.name)
+                                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                            })
+                        })
+                        .or_else(|| {
+                            inner
+                                .tables
+                                .layouts
+                                .iter()
+                                .find(|l| l.kind == LayoutKind::ModelSpace)
+                        })
+                        .map(|l| l.space_id),
+                    SIDECAR_SPACE_PAPER => inner
+                        .tables
+                        .layouts
+                        .iter()
+                        .find(|l| {
+                            l.kind == LayoutKind::PaperSpace
+                                && inner.strings.get(l.name) == Some(name.as_str())
+                        })
+                        .or_else(|| {
+                            inner.tables.layouts.iter().find(|l| {
+                                l.kind == LayoutKind::PaperSpace
+                                    && inner
+                                        .strings
+                                        .get(l.name)
+                                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                            })
+                        })
+                        .map(|l| l.space_id),
+                    SIDECAR_SPACE_BLOCK => inner
+                        .tables
+                        .blocks
+                        .iter()
+                        .find(|b| inner.strings.get(b.name) == Some(name.as_str()))
+                        .or_else(|| {
+                            inner.tables.blocks.iter().find(|b| {
+                                inner
+                                    .strings
+                                    .get(b.name)
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                            })
+                        })
+                        .map(|b| b.space_id),
+                    _ => None,
+                };
+                if let Some(new_sid) = matched_sid {
+                    space_remap.insert(*old_sid, new_sid);
+                }
+            }
+
+            // 3. Remap custom entities and extension record typed refs to new numeric IDs.
+            for env in &mut decoded_ext.custom_entities {
+                if let Some(&new_lid) = layer_remap.get(&env.layer_id.0) {
+                    env.layer_id = new_lid;
+                }
+                if let Some(&new_sid) = space_remap.get(&env.space_id.0) {
+                    env.space_id = new_sid;
+                }
+                remap_typed_refs(
+                    &mut env.refs,
+                    &layer_remap,
+                    &linetype_remap,
+                    &text_style_remap,
+                    &block_remap,
+                );
+            }
+            for rec in &mut decoded_ext.records {
+                remap_typed_refs(
+                    &mut rec.refs,
+                    &layer_remap,
+                    &linetype_remap,
+                    &text_style_remap,
+                    &block_remap,
+                );
+            }
+
+            // 4. Restore BlockDefinition::local_aabb and Layout::extents when zeroed in `doc`.
+            for blk in &mut inner.tables.blocks {
+                if is_zero_aabb(&blk.local_aabb) {
+                    if let Some(bname) = inner.strings.get(blk.name) {
+                        if let Some((_, saved)) = old_block_aabbs
+                            .iter()
+                            .find(|(n, _)| n == bname)
+                            .or_else(|| {
+                                old_block_aabbs
+                                    .iter()
+                                    .find(|(n, _)| n.eq_ignore_ascii_case(bname))
+                            })
+                        {
+                            blk.local_aabb = *saved;
+                        }
+                    }
+                }
+            }
+            for layout in &mut inner.tables.layouts {
+                if is_zero_aabb(&layout.extents) {
+                    let kind = match layout.kind {
+                        LayoutKind::ModelSpace => SIDECAR_SPACE_MODEL,
+                        LayoutKind::PaperSpace => SIDECAR_SPACE_PAPER,
+                    };
+                    if let Some(lname) = inner.strings.get(layout.name) {
+                        if let Some((_, _, saved)) = old_layout_extents
+                            .iter()
+                            .find(|(k, n, _)| *k == kind && n == lname)
+                            .or_else(|| {
+                                old_layout_extents
+                                    .iter()
+                                    .find(|(k, n, _)| *k == kind && n.eq_ignore_ascii_case(lname))
+                            })
+                        {
+                            layout.extents = *saved;
+                        }
+                    }
+                }
+            }
+        }
 
         for decl in decoded_ext.extensions_used {
             if let Some(existing) = inner
@@ -747,4 +1228,303 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
 
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handles::{cadf_byte_buffer_data, cadf_byte_buffer_free, cadf_byte_buffer_len};
+    use cadf::{
+        diff_containers_semantic, verify_container, BlockDefinition, CodecId, Color, CommonProps,
+        CustomEntityEnvelope, Document, Entity, EntityGeometry, EntityId, Layer, LayerFlags,
+        Layout, Linetype, OnDeletePolicy, OnTargetModifyPolicy, RefStrength, SemanticDiffOptions,
+        SliceSource, SnapshotWriteOptions, TextStyle, TransformPolicy, Units, IDENTITY_TRANSFORM,
+    };
+
+    #[test]
+    fn sidecar_v2_remaps_permuted_ids_and_restores_metadata() {
+        // Source document with original IDs:
+        // Linetype CONTINUOUS=0, Layer "0"=0, Layer "WALLS"=1, TextStyle "Standard"=0,
+        // Block "BOLT"=1 (space_id=2), ModelSpace space_id=0, PaperSpace "Sheet-1" space_id=1.
+        let mut src = Document::new();
+        src.metadata.units = Units::Millimeters;
+        let lt_cont = src.strings.intern("CONTINUOUS").unwrap();
+        let lt_desc = src.strings.intern("Solid").unwrap();
+        let l0 = src.strings.intern("0").unwrap();
+        let lwalls = src.strings.intern("WALLS").unwrap();
+        let ts_std = src.strings.intern("Standard").unwrap();
+        let ts_font = src.strings.intern("txt.shx").unwrap();
+        let model_name = src.strings.intern("Model").unwrap();
+        let paper_name = src.strings.intern("Sheet-1").unwrap();
+        let blk_name = src.strings.intern("BOLT").unwrap();
+
+        src.tables.linetypes.push(Linetype {
+            id: LinetypeId(0),
+            name: lt_cont,
+            description: lt_desc,
+            dashes: Vec::new(),
+        });
+        src.tables.layers.push(Layer {
+            id: LayerId(0),
+            name: l0,
+            color: Color::Index(7),
+            linetype_id: LinetypeId(0),
+            lineweight: 25,
+            flags: LayerFlags::PLOTTABLE,
+        });
+        src.tables.layers.push(Layer {
+            id: LayerId(1),
+            name: lwalls,
+            color: Color::Index(1),
+            linetype_id: LinetypeId(0),
+            lineweight: 35,
+            flags: LayerFlags::PLOTTABLE,
+        });
+        src.tables.text_styles.push(TextStyle {
+            id: TextStyleId(0),
+            name: ts_std,
+            font: ts_font,
+            fixed_height: 0.0,
+            width_factor: 1.0,
+            oblique_angle: 0.0,
+        });
+        let model_ext = Aabb3::new([0.0, 0.0, 0.0], [100.0, 50.0, 0.0]).unwrap();
+        let paper_ext = Aabb3::new([0.0, 0.0, 0.0], [297.0, 210.0, 0.0]).unwrap();
+        let blk_aabb = Aabb3::new([-5.0, -5.0, 0.0], [5.0, 5.0, 0.0]).unwrap();
+        src.tables.layouts.push(Layout {
+            space_id: SpaceId(0),
+            name: model_name,
+            kind: LayoutKind::ModelSpace,
+            extents: model_ext,
+            active: true,
+        });
+        src.tables.layouts.push(Layout {
+            space_id: SpaceId(1),
+            name: paper_name,
+            kind: LayoutKind::PaperSpace,
+            extents: paper_ext,
+            active: false,
+        });
+        src.tables.blocks.push(BlockDefinition {
+            id: BlockId(1),
+            name: blk_name,
+            base_point: [0.0, 0.0, 0.0],
+            local_aabb: blk_aabb,
+            space_id: SpaceId(2),
+        });
+
+        let line_id = EntityId::new(100).unwrap();
+        src.spaces.entry(SpaceId(0)).or_default().push(Entity {
+            common: CommonProps::new(line_id, 0, LayerId(1)),
+            geometry: EntityGeometry::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [100.0, 50.0, 0.0],
+            },
+        });
+        src.spaces.entry(SpaceId(2)).or_default().push(Entity {
+            common: CommonProps::new(EntityId::new(101).unwrap(), 0, LayerId(0)),
+            geometry: EntityGeometry::Circle {
+                center: [0.0, 0.0, 0.0],
+                radius: 5.0,
+                extrusion: None,
+            },
+        });
+
+        src.extensions.extensions_used.push(ExtensionDecl {
+            id: 1,
+            name: "test.ext".to_string(),
+            version_major: 1,
+            version_minor: 0,
+        });
+        src.extensions.custom_entities.push(CustomEntityEnvelope {
+            entity_id: EntityId::new(500).unwrap(),
+            extension_id: 1,
+            space_id: SpaceId(1),
+            layer_id: LayerId(1),
+            draw_order: 10,
+            aabb: Aabb3::new([1.0, 2.0, 0.0], [3.0, 4.0, 0.0]).unwrap(),
+            envelope_transform: IDENTITY_TRANSFORM,
+            transform_policy: TransformPolicy::Rigid2D,
+            proxy_geometry_ref: None,
+            flags: 0,
+            refs: vec![
+                TypedRef {
+                    kind: RefKind::Layer,
+                    strength: RefStrength::Hard,
+                    target_id: 1,
+                },
+                TypedRef {
+                    kind: RefKind::BlockDef,
+                    strength: RefStrength::Hard,
+                    target_id: 1,
+                },
+            ],
+            payload_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        });
+        src.extensions.records.push(ExtensionRecord {
+            record_id: 42,
+            extension_id: 1,
+            binding: BindingKind::EntityAttached {
+                target_id: line_id,
+                on_delete: OnDeletePolicy::CascadeDelete,
+                target_fingerprint: 0,
+                on_target_modify: OnTargetModifyPolicy::PreserveAndFlagStale,
+            },
+            flags: 0,
+            refs: vec![
+                TypedRef {
+                    kind: RefKind::Layer,
+                    strength: RefStrength::Soft,
+                    target_id: 1,
+                },
+                TypedRef {
+                    kind: RefKind::Linetype,
+                    strength: RefStrength::Soft,
+                    target_id: 0,
+                },
+                TypedRef {
+                    kind: RefKind::TextStyle,
+                    strength: RefStrength::Soft,
+                    target_id: 0,
+                },
+            ],
+            payload_bytes: vec![0x01, 0x02, 0x03],
+        });
+
+        // Export sidecar v2 bytes via FFI.
+        let src_handle = Box::into_raw(Box::new(CadfDoc::new(src.clone())));
+        let mut buf_ptr: *mut CadfByteBuffer = std::ptr::null_mut();
+        let st = unsafe { cadf_doc_export_sidecar_bytes(src_handle, &mut buf_ptr) };
+        assert_eq!(st, CadfStatus::CadfOk);
+        let sidecar_slice = unsafe {
+            std::slice::from_raw_parts(
+                cadf_byte_buffer_data(buf_ptr),
+                cadf_byte_buffer_len(buf_ptr),
+            )
+        }
+        .to_vec();
+        unsafe {
+            cadf_byte_buffer_free(buf_ptr);
+            drop(Box::from_raw(src_handle));
+        }
+
+        // Destination document simulating host re-export with:
+        // - Permuted numeric IDs: Linetype=10 ("Continuous"), Layer "0"=20, Layer "WALLS"=25,
+        //   TextStyle "Standard"=30, ModelSpace=40, PaperSpace "Sheet-1"=41, Block "BOLT"=50 (space=42).
+        // - Zeroed block local_aabb and layout extents.
+        let mut dst = Document::new();
+        dst.metadata.units = Units::Millimeters;
+        let d_lt = dst.strings.intern("Continuous").unwrap();
+        let d_lt_desc = dst.strings.intern("Solid").unwrap();
+        let d_l0 = dst.strings.intern("0").unwrap();
+        let d_lwalls = dst.strings.intern("WALLS").unwrap();
+        let d_ts = dst.strings.intern("Standard").unwrap();
+        let d_font = dst.strings.intern("txt.shx").unwrap();
+        let d_model = dst.strings.intern("Model").unwrap();
+        let d_paper = dst.strings.intern("Sheet-1").unwrap();
+        let d_blk = dst.strings.intern("BOLT").unwrap();
+
+        dst.tables.linetypes.push(Linetype {
+            id: LinetypeId(10),
+            name: d_lt,
+            description: d_lt_desc,
+            dashes: Vec::new(),
+        });
+        dst.tables.layers.push(Layer {
+            id: LayerId(20),
+            name: d_l0,
+            color: Color::Index(7),
+            linetype_id: LinetypeId(10),
+            lineweight: 25,
+            flags: LayerFlags::PLOTTABLE,
+        });
+        dst.tables.layers.push(Layer {
+            id: LayerId(25),
+            name: d_lwalls,
+            color: Color::Index(1),
+            linetype_id: LinetypeId(10),
+            lineweight: 35,
+            flags: LayerFlags::PLOTTABLE,
+        });
+        dst.tables.text_styles.push(TextStyle {
+            id: TextStyleId(30),
+            name: d_ts,
+            font: d_font,
+            fixed_height: 0.0,
+            width_factor: 1.0,
+            oblique_angle: 0.0,
+        });
+        let zero_aabb = Aabb3::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]).unwrap();
+        dst.tables.layouts.push(Layout {
+            space_id: SpaceId(40),
+            name: d_model,
+            kind: LayoutKind::ModelSpace,
+            extents: zero_aabb,
+            active: true,
+        });
+        dst.tables.layouts.push(Layout {
+            space_id: SpaceId(41),
+            name: d_paper,
+            kind: LayoutKind::PaperSpace,
+            extents: zero_aabb,
+            active: false,
+        });
+        dst.tables.blocks.push(BlockDefinition {
+            id: BlockId(50),
+            name: d_blk,
+            base_point: [0.0, 0.0, 0.0],
+            local_aabb: zero_aabb,
+            space_id: SpaceId(42),
+        });
+        dst.spaces.entry(SpaceId(40)).or_default().push(Entity {
+            common: CommonProps::new(line_id, 0, LayerId(25)),
+            geometry: EntityGeometry::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [100.0, 50.0, 0.0],
+            },
+        });
+        dst.spaces.entry(SpaceId(42)).or_default().push(Entity {
+            common: CommonProps::new(EntityId::new(101).unwrap(), 0, LayerId(20)),
+            geometry: EntityGeometry::Circle {
+                center: [0.0, 0.0, 0.0],
+                radius: 5.0,
+                extrusion: None,
+            },
+        });
+
+        let dst_handle = Box::into_raw(Box::new(CadfDoc::new(dst)));
+        let st = unsafe {
+            cadf_doc_import_sidecar_bytes(dst_handle, sidecar_slice.as_ptr(), sidecar_slice.len())
+        };
+        assert_eq!(st, CadfStatus::CadfOk);
+        let dst_final = unsafe { Box::from_raw(dst_handle) }.doc;
+
+        // Verify remapped IDs on CustomEntityEnvelope and ExtensionRecord.
+        assert_eq!(dst_final.extensions.custom_entities[0].layer_id, LayerId(25));
+        assert_eq!(dst_final.extensions.custom_entities[0].space_id, SpaceId(41));
+        assert_eq!(dst_final.extensions.custom_entities[0].refs[0].target_id, 25);
+        assert_eq!(dst_final.extensions.custom_entities[0].refs[1].target_id, 50);
+        assert_eq!(dst_final.extensions.records[0].refs[0].target_id, 25);
+        assert_eq!(dst_final.extensions.records[0].refs[1].target_id, 10);
+        assert_eq!(dst_final.extensions.records[0].refs[2].target_id, 30);
+
+        // Verify container validity and 0 semantic diffs.
+        let (src_bytes, _) = src
+            .encode_to_vec(CodecId::Raw, &SnapshotWriteOptions::default())
+            .unwrap();
+        let (dst_bytes, _) = dst_final
+            .encode_to_vec(CodecId::Raw, &SnapshotWriteOptions::default())
+            .unwrap();
+        let vrep = verify_container(&SliceSource::new(&dst_bytes), Limits::default());
+        assert!(vrep.ok, "verify_container failed: {:?}", vrep.issues);
+
+        let drep = diff_containers_semantic(
+            &src_bytes,
+            &dst_bytes,
+            &Limits::default(),
+            &SemanticDiffOptions::default(),
+        )
+        .unwrap();
+        assert!(drep.is_empty(), "expected 0 semantic diffs, got {:?}", drep.entries);
+    }
 }

@@ -42,6 +42,9 @@ Acad::ErrorStatus stamp_layer_id(AcDbObject* obj, std::uint32_t layer_id);
 /// Reads `CADF_LID:<hex>` XDATA from a layer table record, if present.
 std::optional<std::uint32_t> read_layer_id(const AcDbObject* obj);
 
+/// Clears all RegApp "CADF" XDATA from `obj` (must be open for write).
+Acad::ErrorStatus clear_cadf_xdata(AcDbObject* obj);
+
 /// Removes any existing `CADF_SIDECAR` Xrecord from `db`'s Named Objects Dictionary.
 Acad::ErrorStatus clear_sidecar_xrecord(AcDbDatabase* db);
 

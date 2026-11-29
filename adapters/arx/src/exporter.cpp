@@ -572,6 +572,12 @@ CadfCommonProps extract_common_props(const AcDbEntity* ent,
         cp.lineweight = static_cast<std::int16_t>(lw);
     }
 
+    // CADF v0.1 convention: BY_LAYER indicates any property inherits from layer
+    // (unless BY_BLOCK is active on color).
+    if (!col.isByBlock() && (col.isByLayer() || !cp.has_linetype_id || !cp.has_lineweight)) {
+        cp.flags |= CADF_ENTITY_FLAG_BY_LAYER;
+    }
+
     const double ltscale = ent->linetypeScale();
     if (ltscale > 0.0 && std::fabs(ltscale - 1.0) > 1e-12) {
         cp.has_ltscale = true;

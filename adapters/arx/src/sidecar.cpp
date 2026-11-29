@@ -161,6 +161,18 @@ std::optional<std::uint32_t> read_layer_id(const AcDbObject* obj) {
     return static_cast<std::uint32_t>(val);
 }
 
+Acad::ErrorStatus clear_cadf_xdata(AcDbObject* obj) {
+    if (obj == nullptr) {
+        return Acad::eNullEntityPointer;
+    }
+    const auto app_w = utf8_to_achar(kCadfRegAppName);
+    ResbufGuard rb(acutBuildList(AcDb::kDxfRegAppName, app_w.c_str(), RTNONE));
+    if (rb.rb == nullptr) {
+        return Acad::eOutOfMemory;
+    }
+    return obj->setXData(rb.rb);
+}
+
 Acad::ErrorStatus clear_sidecar_xrecord(AcDbDatabase* db) {
     if (db == nullptr) {
         return Acad::eNoDatabase;

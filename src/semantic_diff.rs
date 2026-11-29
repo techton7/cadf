@@ -1336,19 +1336,26 @@ fn geometry_equal(
                 extrusion: exb,
             },
         ) => {
-            let align_ok = match (apa, apb) {
-                (None, None) => true,
-                (Some(x), Some(y)) => approx_eq_pt3(*x, *y, tol),
-                _ => false,
+            if haa != hab || vaa != vab {
+                return false;
+            }
+            let anchor_ok = if *haa == 0 && *vaa == 0 {
+                // Left-baseline text: `position` is the anchor; `align_point` is unused.
+                approx_eq_pt3(*pa, *pb, tol)
+            } else {
+                // Aligned text: `align_point` is the primary anchor while `position` is
+                // font-metric-derived by renderers.
+                match (apa, apb) {
+                    (Some(x), Some(y)) => approx_eq_pt3(*x, *y, tol),
+                    (None, None) => approx_eq_pt3(*pa, *pb, tol),
+                    _ => false,
+                }
             };
-            approx_eq_pt3(*pa, *pb, tol)
-                && align_ok
+            anchor_ok
                 && approx_eq(*ha, *hb, tol)
                 && approx_eq_angle(*ra, *rb, tol)
                 && resolve_str(ctx_l.doc, *ta) == resolve_str(ctx_r.doc, *tb)
                 && ctx_l.text_style_name(*sa) == ctx_r.text_style_name(*sb)
-                && haa == hab
-                && vaa == vab
                 && approx_eq_extrusion(*exa, *exb, tol)
         }
         (
@@ -2044,5 +2051,109 @@ mod tests {
         assert!(diff_documents_semantic(&left, &right, &relaxed)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn text_alignment_canonicalization_left_baseline_and_aligned() {
+        let mut left = make_base_doc();
+        let style_name = left.strings.intern("Standard").unwrap();
+        let font_name = left.strings.intern("txt.shx").unwrap();
+        left.tables.text_styles.push(TextStyle {
+            id: TextStyleId(0),
+            name: style_name,
+            font: font_name,
+            fixed_height: 0.0,
+            width_factor: 1.0,
+            oblique_angle: 0.0,
+        });
+        let label_left = left.strings.intern("LEFT").unwrap();
+        let label_center = left.strings.intern("CENTER").unwrap();
+
+        let mut ids = IdGenerator::new(77);
+        let e_left = ids.next_id();
+        let e_center = ids.next_id();
+
+        left.spaces.entry(SpaceId(0)).or_default().extend([
+            Entity {
+                common: CommonProps::new(e_left, 1, LayerId(0)),
+                geometry: EntityGeometry::Text {
+                    position: [10.0, 20.0, 0.0],
+                    align_point: None,
+                    height: 2.5,
+                    rotation: 0.0,
+                    text: label_left,
+                    style_id: TextStyleId(0),
+                    h_align: 0,
+                    v_align: 0,
+                    extrusion: None,
+                },
+            },
+            Entity {
+                common: CommonProps::new(e_center, 2, LayerId(0)),
+                geometry: EntityGeometry::Text {
+                    position: [45.0, 18.0, 0.0],
+                    align_point: Some([50.0, 20.0, 0.0]),
+                    height: 2.5,
+                    rotation: 0.0,
+                    text: label_center,
+                    style_id: TextStyleId(0),
+                    h_align: 1,
+                    v_align: 2,
+                    extrusion: None,
+                },
+            },
+        ]);
+
+        // Right: left-baseline has unused align_point=Some(...), aligned has drifted position
+        // (font-metric-derived) while align_point matches within tol.
+        let mut right = left.clone();
+        {
+            let ents = right.spaces.get_mut(&SpaceId(0)).unwrap();
+            if let EntityGeometry::Text {
+                ref mut align_point,
+                ..
+            } = ents[0].geometry
+            {
+                *align_point = Some([10.0, 20.0, 0.0]);
+            }
+            if let EntityGeometry::Text {
+                ref mut position,
+                ref mut align_point,
+                ..
+            } = ents[1].geometry
+            {
+                *position = [41.25, 19.75, 0.0];
+                *align_point = Some([50.0 + 5e-10, 20.0 - 5e-10, 0.0]);
+            }
+        }
+        let rep = diff_documents_semantic(&left, &right, &SemanticDiffOptions::default()).unwrap();
+        assert!(rep.is_empty(), "unexpected diffs: {:?}", rep.entries);
+
+        // Aligned text must still fail if align_point drifts beyond tol.
+        let mut right_bad_align = right.clone();
+        if let EntityGeometry::Text {
+            ref mut align_point,
+            ..
+        } = right_bad_align.spaces.get_mut(&SpaceId(0)).unwrap()[1].geometry
+        {
+            *align_point = Some([50.5, 20.0, 0.0]);
+        }
+        let rep_bad =
+            diff_documents_semantic(&left, &right_bad_align, &SemanticDiffOptions::default())
+                .unwrap();
+        assert!(!rep_bad.is_empty());
+
+        // Left-baseline text must still fail if position drifts beyond tol.
+        let mut right_bad_pos = right.clone();
+        if let EntityGeometry::Text {
+            ref mut position, ..
+        } = right_bad_pos.spaces.get_mut(&SpaceId(0)).unwrap()[0].geometry
+        {
+            *position = [10.5, 20.0, 0.0];
+        }
+        let rep_bad_pos =
+            diff_documents_semantic(&left, &right_bad_pos, &SemanticDiffOptions::default())
+                .unwrap();
+        assert!(!rep_bad_pos.is_empty());
     }
 }

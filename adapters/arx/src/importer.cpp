@@ -185,6 +185,175 @@ void clear_btr_entities(AcDbBlockTableRecord* btr, bool preserve_viewports) {
             ent->erase();
         }
     }
+
+    // Clear any stale draw-order sortents table on this BTR so fresh imports start clean.
+    AcDbSortentsTable* raw_sort = nullptr;
+    if (btr->getSortentsTable(raw_sort, AcDb::kForWrite, false) == Acad::eOk &&
+        raw_sort != nullptr) {
+        AcDbObjectPointer<AcDbSortentsTable> sort_tbl;
+        sort_tbl.acquire(raw_sort);
+        sort_tbl->erase();
+    }
+}
+
+void unlock_and_thaw_all_layers(AcDbDatabase* db) {
+    if (db == nullptr) {
+        return;
+    }
+    AcDbLayerTable* raw_tbl = nullptr;
+    if (db->getLayerTable(raw_tbl, AcDb::kForRead) != Acad::eOk || raw_tbl == nullptr) {
+        return;
+    }
+    AcDbObjectPointer<AcDbLayerTable> tbl;
+    tbl.acquire(raw_tbl);
+
+    AcDbLayerTableIterator* raw_it = nullptr;
+    if (tbl->newIterator(raw_it) != Acad::eOk || raw_it == nullptr) {
+        return;
+    }
+    std::vector<AcDbObjectId> layer_ids;
+    for (; !raw_it->done(); raw_it->step()) {
+        AcDbObjectId lid;
+        if (raw_it->getRecordId(lid) == Acad::eOk && !lid.isNull()) {
+            layer_ids.push_back(lid);
+        }
+    }
+    delete raw_it;
+
+    for (const AcDbObjectId& lid : layer_ids) {
+        AcDbObjectPointer<AcDbLayerTableRecord> rec(lid, AcDb::kForWrite);
+        if (rec.openStatus() == Acad::eOk) {
+            if (rec->isLocked()) {
+                rec->setIsLocked(false);
+            }
+            if (rec->isFrozen()) {
+                rec->setIsFrozen(false);
+            }
+        }
+    }
+}
+
+void clear_all_database_entities(AcDbDatabase* db) {
+    if (db == nullptr) {
+        return;
+    }
+    AcDbBlockTable* raw_bt = nullptr;
+    if (db->getBlockTable(raw_bt, AcDb::kForRead) != Acad::eOk || raw_bt == nullptr) {
+        return;
+    }
+    AcDbObjectPointer<AcDbBlockTable> bt;
+    bt.acquire(raw_bt);
+
+    AcDbObjectId ms_btr_id;
+    bt->getAt(ACDB_MODEL_SPACE, ms_btr_id);
+
+    AcDbBlockTableIterator* raw_it = nullptr;
+    if (bt->newIterator(raw_it) != Acad::eOk || raw_it == nullptr) {
+        return;
+    }
+    std::vector<AcDbObjectId> btr_ids;
+    for (; !raw_it->done(); raw_it->step()) {
+        AcDbObjectId bid;
+        if (raw_it->getRecordId(bid) == Acad::eOk && !bid.isNull()) {
+            btr_ids.push_back(bid);
+        }
+    }
+    delete raw_it;
+
+    for (const AcDbObjectId& bid : btr_ids) {
+        AcDbObjectPointer<AcDbBlockTableRecord> btr(bid, AcDb::kForWrite);
+        if (btr.openStatus() != Acad::eOk) {
+            continue;
+        }
+        if (btr->isAnonymous() || btr->isFromExternalReference()) {
+            continue;
+        }
+        if (bid == ms_btr_id) {
+            clear_btr_entities(btr.object(), false);
+        } else if (btr->isLayout()) {
+            clear_btr_entities(btr.object(), true);
+        } else {
+            const ACHAR* name_w = nullptr;
+            if (btr->getName(name_w) == Acad::eOk && name_w != nullptr) {
+                const std::string name = achar_to_utf8(name_w);
+                if (!name.empty() && name[0] != '*') {
+                    clear_btr_entities(btr.object(), false);
+                }
+            }
+        }
+    }
+}
+
+void erase_stale_blocks(AcDbDatabase* db, const CadfDoc* doc) {
+    if (db == nullptr || doc == nullptr) {
+        return;
+    }
+    std::vector<std::string> incoming_blocks;
+    const std::size_t blk_count = cadf_doc_block_def_count(doc);
+    incoming_blocks.reserve(blk_count);
+    for (std::size_t i = 0; i < blk_count; ++i) {
+        CadfBlockDefInfo info{};
+        if (cadf_doc_get_block_def(doc, i, &info) == CADF_OK) {
+            const std::string_view sv = sv_from_cadf(info.name);
+            if (!sv.empty()) {
+                incoming_blocks.emplace_back(sv);
+            }
+        }
+    }
+
+    auto is_incoming = [&](std::string_view name) {
+        for (const auto& inc : incoming_blocks) {
+            if (iequals_ascii(inc, name)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    AcDbBlockTable* raw_bt = nullptr;
+    if (db->getBlockTable(raw_bt, AcDb::kForRead) != Acad::eOk || raw_bt == nullptr) {
+        return;
+    }
+    AcDbObjectPointer<AcDbBlockTable> bt;
+    bt.acquire(raw_bt);
+
+    AcDbBlockTableIterator* raw_it = nullptr;
+    if (bt->newIterator(raw_it) != Acad::eOk || raw_it == nullptr) {
+        return;
+    }
+    std::vector<AcDbObjectId> stale_ids;
+    for (; !raw_it->done(); raw_it->step()) {
+        AcDbBlockTableRecord* raw_btr = nullptr;
+        if (raw_it->getRecord(raw_btr, AcDb::kForRead) != Acad::eOk || raw_btr == nullptr) {
+            continue;
+        }
+        AcDbObjectPointer<AcDbBlockTableRecord> btr;
+        btr.acquire(raw_btr);
+        if (btr->isLayout() || btr->isAnonymous() || btr->isFromExternalReference()) {
+            continue;
+        }
+        const ACHAR* name_w = nullptr;
+        if (btr->getName(name_w) != Acad::eOk || name_w == nullptr) {
+            continue;
+        }
+        const std::string name = achar_to_utf8(name_w);
+        if (name.empty() || name[0] == '*') {
+            continue;
+        }
+        if (!is_incoming(name)) {
+            stale_ids.push_back(btr->objectId());
+        }
+    }
+    delete raw_it;
+
+    for (const AcDbObjectId& bid : stale_ids) {
+        AcDbObjectPointer<AcDbBlockTableRecord> btr(bid, AcDb::kForWrite);
+        if (btr.openStatus() == Acad::eOk) {
+            if (btr->erase() != Acad::eOk) {
+                clear_cadf_xdata(btr.object());
+            }
+        }
+    }
 }
 
 struct ImportTables {
@@ -393,20 +562,20 @@ bool upsert_layers(AcDbDatabase* db, const CadfDoc* doc, ImportTables& tables, s
 
     const auto zero_w = utf8_to_achar("0");
     tbl->getAt(zero_w.c_str(), tables.default_layer_id);
-    const AcDbObjectId current_layer_id = db->clayer();
 
-    auto configure_layer = [&](AcDbLayerTableRecord* rec, const CadfLayerInfo& info, bool is_current) {
+    // Keep all layers unlocked and thawed during entity import; `finalize_layer_flags`
+    // applies incoming CADF frozen/locked/off flags after all entities are appended.
+    auto configure_layer = [&](AcDbLayerTableRecord* rec, const CadfLayerInfo& info) {
         rec->setColor(to_accm_color(info.color));
         auto lt_it = tables.linetypes.find(info.linetype_id);
         if (lt_it != tables.linetypes.end() && !lt_it->second.isNull()) {
             rec->setLinetypeObjectId(lt_it->second);
         }
         rec->setLineWeight(to_acdb_lineweight(info.lineweight));
-        rec->setIsOff((info.flags & CADF_LAYER_FLAG_OFF) != 0);
-        if (!is_current) {
-            rec->setIsFrozen((info.flags & CADF_LAYER_FLAG_FROZEN) != 0);
+        rec->setIsLocked(false);
+        if (rec->isFrozen()) {
+            rec->setIsFrozen(false);
         }
-        rec->setIsLocked((info.flags & CADF_LAYER_FLAG_LOCKED) != 0);
         rec->setIsPlottable((info.flags & CADF_LAYER_FLAG_PLOTTABLE) != 0);
         stamp_layer_id(rec, info.id);
     };
@@ -428,7 +597,7 @@ bool upsert_layers(AcDbDatabase* db, const CadfDoc* doc, ImportTables& tables, s
         if (tbl->getAt(name_w.c_str(), rec_id) == Acad::eOk && !rec_id.isNull()) {
             AcDbObjectPointer<AcDbLayerTableRecord> rec(rec_id, AcDb::kForWrite);
             if (rec.openStatus() == Acad::eOk) {
-                configure_layer(rec.object(), info, rec_id == current_layer_id);
+                configure_layer(rec.object(), info);
             }
             tables.layers[info.id] = rec_id;
             continue;
@@ -444,11 +613,38 @@ bool upsert_layers(AcDbDatabase* db, const CadfDoc* doc, ImportTables& tables, s
             delete rec;
             continue;
         }
-        configure_layer(rec, info, false);
+        configure_layer(rec, info);
         rec->close();
         tables.layers[info.id] = rec_id;
     }
     return true;
+}
+
+void finalize_layer_flags(AcDbDatabase* db, const CadfDoc* doc, const ImportTables& tables) {
+    if (db == nullptr || doc == nullptr) {
+        return;
+    }
+    const AcDbObjectId current_layer_id = db->clayer();
+    const std::size_t count = cadf_doc_layer_count(doc);
+    for (std::size_t i = 0; i < count; ++i) {
+        CadfLayerInfo info{};
+        if (cadf_doc_get_layer(doc, i, &info) != CADF_OK) {
+            continue;
+        }
+        auto it = tables.layers.find(info.id);
+        if (it == tables.layers.end() || it->second.isNull()) {
+            continue;
+        }
+        AcDbObjectPointer<AcDbLayerTableRecord> rec(it->second, AcDb::kForWrite);
+        if (rec.openStatus() != Acad::eOk) {
+            continue;
+        }
+        rec->setIsOff((info.flags & CADF_LAYER_FLAG_OFF) != 0);
+        if (it->second != current_layer_id) {
+            rec->setIsFrozen((info.flags & CADF_LAYER_FLAG_FROZEN) != 0);
+        }
+        rec->setIsLocked((info.flags & CADF_LAYER_FLAG_LOCKED) != 0);
+    }
 }
 
 AcDbEntity* create_entity_from_batch(const CadfReadBatchView& batch,
@@ -696,7 +892,6 @@ AcDbEntity* create_entity_from_batch(const CadfReadBatchView& batch,
             text->setPosition(AcGePoint3d(p[0], p[1], p[2]));
             text->setHeight(batch.texts.heights[idx]);
             text->setRotation(batch.texts.rotations[idx]);
-            text->setTextString(txt_w.c_str());
 
             auto st_it = tables.text_styles.find(batch.texts.style_ids[idx]);
             if (st_it != tables.text_styles.end() && !st_it->second.isNull()) {
@@ -704,6 +899,8 @@ AcDbEntity* create_entity_from_batch(const CadfReadBatchView& batch,
             } else if (!tables.default_text_style_id.isNull()) {
                 text->setTextStyle(tables.default_text_style_id);
             }
+
+            text->setTextString(txt_w.c_str());
 
             const std::uint8_t h_align = batch.texts.h_aligns[idx];
             const std::uint8_t v_align = batch.texts.v_aligns[idx];
@@ -713,7 +910,8 @@ AcDbEntity* create_entity_from_batch(const CadfReadBatchView& batch,
             if (v_align <= 3) {
                 text->setVerticalMode(static_cast<AcDb::TextVertMode>(v_align));
             }
-            if (batch.texts.has_align_point != nullptr &&
+            if ((h_align != 0 || v_align != 0) &&
+                batch.texts.has_align_point != nullptr &&
                 batch.texts.align_points != nullptr &&
                 batch.texts.has_align_point[idx]) {
                 const auto& ap = batch.texts.align_points[idx];
@@ -759,20 +957,30 @@ AcDbEntity* create_entity_from_batch(const CadfReadBatchView& batch,
             const std::uint16_t rows = batch.block_inserts.rows[idx];
             const std::uint16_t cols = batch.block_inserts.cols[idx];
 
+            // CRITICAL ORDER: setBlockTableRecord -> setNormal FIRST -> setPosition
+            // so AcDbBlockReference stores WCS position under the final OCS normal.
             AcDbBlockReference* ref = nullptr;
             if (rows > 1 || cols > 1) {
-                ref = new AcDbMInsertBlock(pos,
-                                           blk_it->second,
-                                           cols,
-                                           rows,
-                                           batch.block_inserts.col_spacings[idx],
-                                           batch.block_inserts.row_spacings[idx]);
+                auto* mins = new AcDbMInsertBlock();
+                mins->setBlockTableRecord(blk_it->second);
+                mins->setNormal(normal);
+                mins->setPosition(pos);
+                mins->setScaleFactors(AcGeScale3d(sc[0], sc[1], sc[2]));
+                mins->setRotation(batch.block_inserts.rotations[idx]);
+                mins->setColumns(cols);
+                mins->setRows(rows);
+                mins->setColumnSpacing(batch.block_inserts.col_spacings[idx]);
+                mins->setRowSpacing(batch.block_inserts.row_spacings[idx]);
+                ref = mins;
             } else {
-                ref = new AcDbBlockReference(pos, blk_it->second);
+                auto* bref = new AcDbBlockReference();
+                bref->setBlockTableRecord(blk_it->second);
+                bref->setNormal(normal);
+                bref->setPosition(pos);
+                bref->setScaleFactors(AcGeScale3d(sc[0], sc[1], sc[2]));
+                bref->setRotation(batch.block_inserts.rotations[idx]);
+                ref = bref;
             }
-            ref->setNormal(normal);
-            ref->setScaleFactors(AcGeScale3d(sc[0], sc[1], sc[2]));
-            ref->setRotation(batch.block_inserts.rotations[idx]);
             return ref;
         }
         default:
@@ -963,6 +1171,7 @@ bool import_layouts(AcDbDatabase* db,
 
     const std::size_t layout_count = cadf_doc_layout_count(doc);
     bool imported_model = false;
+    std::vector<std::string> incoming_paper_layouts;
 
     for (std::size_t i = 0; i < layout_count; ++i) {
         CadfLayoutInfo info{};
@@ -987,6 +1196,7 @@ bool import_layouts(AcDbDatabase* db,
             if (name_sv.empty()) {
                 continue;
             }
+            incoming_paper_layouts.emplace_back(name_sv);
             const auto name_w = utf8_to_achar(name_sv);
             AcDbObjectId layout_id = layout_mgr->findLayoutNamed(name_w.c_str(), db);
             AcDbObjectId ps_btr_id;
@@ -1012,6 +1222,53 @@ bool import_layouts(AcDbDatabase* db,
             stamp_space_id(ps_btr.object(), info.space_id);
             if (!import_space_entities(doc, info.space_id, ps_btr.object(), tables, err)) {
                 return false;
+            }
+        }
+    }
+
+    // Delete stale PaperSpace layouts not present in the incoming CADF doc.
+    // Incoming PaperSpace layouts were created above so AutoCAD always retains >= 1 PaperSpace
+    // layout when the incoming doc has one.
+    if (layout_mgr != nullptr) {
+        auto is_incoming_paper = [&](std::string_view name) {
+            for (const auto& inc : incoming_paper_layouts) {
+                if (iequals_ascii(inc, name)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::vector<std::string> stale_layouts;
+        AcDbObjectId layout_dict_id = db->layoutDictionaryId();
+        if (!layout_dict_id.isNull()) {
+            AcDbObjectPointer<AcDbDictionary> dict(layout_dict_id, AcDb::kForRead);
+            if (dict.openStatus() == Acad::eOk) {
+                AcDbDictionaryIterator* raw_it = dict->newIterator();
+                if (raw_it != nullptr) {
+                    for (; !raw_it->done(); raw_it->next()) {
+                        AcDbObjectPointer<AcDbLayout> layout(raw_it->objectId(), AcDb::kForRead);
+                        if (layout.openStatus() != Acad::eOk || layout->modelType()) {
+                            continue;
+                        }
+                        const ACHAR* lname_w = nullptr;
+                        if (layout->getLayoutName(lname_w) == Acad::eOk && lname_w != nullptr) {
+                            const std::string lname = achar_to_utf8(lname_w);
+                            if (!lname.empty() && !is_incoming_paper(lname)) {
+                                stale_layouts.push_back(lname);
+                            }
+                        }
+                    }
+                    delete raw_it;
+                }
+            }
+        }
+
+        if (!stale_layouts.empty()) {
+            layout_mgr->setCurrentLayout(ACRX_T("Model"), db);
+            for (const std::string& lname : stale_layouts) {
+                const auto name_w = utf8_to_achar(lname);
+                layout_mgr->deleteLayout(name_w.c_str(), db);
             }
         }
     }
@@ -1057,6 +1314,12 @@ bool cadf_import_into_db(AcDbDatabase* db, const char* path_utf8, std::string& e
     // Clear existing CADF_SIDECAR before importing.
     clear_sidecar_xrecord(db);
 
+    // Unlock and thaw all layers before clearing entities so locked/frozen layers never block
+    // erasing stale entities or appending incoming ones.
+    unlock_and_thaw_all_layers(db);
+    clear_all_database_entities(db);
+    erase_stale_blocks(db, doc_guard.doc);
+
     // Set $INSUNITS via explicit FFI lookup table.
     std::uint16_t cadf_units = 0;
     if (cadf_doc_get_units(doc_guard.doc, &cadf_units) == CADF_OK) {
@@ -1080,6 +1343,9 @@ bool cadf_import_into_db(AcDbDatabase* db, const char* path_utf8, std::string& e
     if (!import_layouts(db, doc_guard.doc, tables, err)) {
         return false;
     }
+
+    // Re-apply incoming CADF layer off/frozen/locked flags now that all entities are imported.
+    finalize_layer_flags(db, doc_guard.doc, tables);
 
     // Export CSDC sidecar and persist to ACAD_NOD -> CADF_SIDECAR.
     CadfByteBufferGuard sidecar_buf;
