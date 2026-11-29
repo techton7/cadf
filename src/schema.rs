@@ -14,8 +14,8 @@ use crate::limits::{
     checked_mul_usize, try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget,
 };
 use crate::tables::{
-    validate_finite_f64, validate_finite_point2, validate_finite_point3, BlockId, Color, LayerId,
-    LinetypeId, StringId, TextStyleId,
+    validate_finite_f64, validate_finite_point2, validate_finite_point3, BlockId, Color,
+    CoreTables, LayerId, LinetypeId, StringId, StringPool, TextStyleId,
 };
 
 /// Four-byte magic prefix for an encoded SoA entity tile payload.
@@ -802,25 +802,29 @@ impl EntityGeometry {
     }
 
     /// Computes a sound conservative 3D world [`Aabb3`] enclosing this geometry.
+    ///
+    /// Includes exact analytical 2D bulge arc bounds for [`EntityGeometry::LwPolyline`] and
+    /// [`EntityGeometry::Hatch`]. For [`EntityGeometry::BlockInsert`] and [`EntityGeometry::Text`],
+    /// table and string pool context is not available here, so conservative local fallbacks are
+    /// used; callers with [`CoreTables`] and [`StringPool`] access should call
+    /// [`EntityGeometry::aabb_with_context`].
     pub fn aabb(&self) -> Result<Aabb3> {
         self.validate()?;
         match self {
             Self::LwPolyline {
                 vertices,
+                bulges,
+                closed,
                 elevation,
                 extrusion,
                 ..
-            } => planar_points_aabb(vertices.iter().copied(), *elevation, *extrusion),
+            } => planar_polyline_aabb(vertices, bulges, *closed, *elevation, *extrusion),
             Self::Hatch {
                 loops,
                 elevation,
                 extrusion,
                 ..
-            } => planar_points_aabb(
-                loops.iter().flat_map(|l| l.vertices.iter().copied()),
-                *elevation,
-                *extrusion,
-            ),
+            } => planar_hatch_aabb(loops, *elevation, *extrusion),
             Self::Point(p) => Aabb3::from_point(*p),
             Self::Line { start, end } => Aabb3::from_points(&[*start, *end]),
             Self::Circle {
@@ -911,6 +915,160 @@ impl EntityGeometry {
             }
         }
     }
+
+    /// Computes a sound 3D world [`Aabb3`] enclosing this geometry using [`CoreTables`] and
+    /// [`StringPool`] context for [`EntityGeometry::BlockInsert`] and [`EntityGeometry::Text`].
+    ///
+    /// - For [`EntityGeometry::BlockInsert`], resolves [`crate::tables::BlockDefinition`] from
+    ///   `tables.blocks`, transforms `local_aabb` relative to `base_point` by `scale`, `rotation`,
+    ///   OCS `extrusion`, and `position`, and expands across all MINSERT `(rows, cols)` instances.
+    ///   Falls back conservatively to [`EntityGeometry::aabb`] if `block_id` is absent.
+    /// - For [`EntityGeometry::Text`], resolves string length from `strings` and optional
+    ///   `width_factor` from `tables.text_styles`, computes a conservative rotated text extent box,
+    ///   applies OCS `extrusion` if non-default, and unions with `align_point` when present.
+    /// - All other variants (including exact bulged [`EntityGeometry::LwPolyline`] and
+    ///   [`EntityGeometry::Hatch`]) delegate to [`EntityGeometry::aabb`].
+    pub fn aabb_with_context(&self, tables: &CoreTables, strings: &StringPool) -> Result<Aabb3> {
+        self.validate()?;
+        match self {
+            Self::BlockInsert {
+                block_id,
+                position,
+                scale,
+                rotation,
+                rows,
+                cols,
+                row_spacing,
+                col_spacing,
+                extrusion,
+            } => {
+                let Some(block) = tables.blocks.iter().find(|b| b.id == *block_id) else {
+                    return self.aabb();
+                };
+                block.local_aabb.validate()?;
+                validate_finite_point3(block.base_point, "block.base_point")?;
+
+                let lmin = [
+                    block.local_aabb.min[0] - block.base_point[0],
+                    block.local_aabb.min[1] - block.base_point[1],
+                    block.local_aabb.min[2] - block.base_point[2],
+                ];
+                let lmax = [
+                    block.local_aabb.max[0] - block.base_point[0],
+                    block.local_aabb.max[1] - block.base_point[1],
+                    block.local_aabb.max[2] - block.base_point[2],
+                ];
+
+                let sx0 = lmin[0] * scale[0];
+                let sx1 = lmax[0] * scale[0];
+                let sy0 = lmin[1] * scale[1];
+                let sy1 = lmax[1] * scale[1];
+                let sz0 = lmin[2] * scale[2];
+                let sz1 = lmax[2] * scale[2];
+
+                let xs = [min_f64(sx0, sx1), max_f64(sx0, sx1)];
+                let ys = [min_f64(sy0, sy1), max_f64(sy0, sy1)];
+                let zs = [min_f64(sz0, sz1), max_f64(sz0, sz1)];
+
+                let (sin_r, cos_r) = sin_cos_f64(*rotation);
+                let basis = normalize_extrusion(*extrusion).map(arbitrary_axis_basis);
+
+                let max_col = f64::from(cols.saturating_sub(1));
+                let max_row = f64::from(rows.saturating_sub(1));
+                let grid_corners = [
+                    (0.0, 0.0),
+                    (max_col * *col_spacing, 0.0),
+                    (0.0, max_row * *row_spacing),
+                    (max_col * *col_spacing, max_row * *row_spacing),
+                ];
+
+                let mut points = [[0.0_f64; 3]; 32];
+                let mut idx = 0usize;
+                for &(ox_local, oy_local) in &grid_corners {
+                    let ox = ox_local * cos_r - oy_local * sin_r;
+                    let oy = ox_local * sin_r + oy_local * cos_r;
+                    for &lx in &xs {
+                        for &ly in &ys {
+                            let rx = lx * cos_r - ly * sin_r + ox;
+                            let ry = lx * sin_r + ly * cos_r + oy;
+                            for &lz in &zs {
+                                let offset = match basis {
+                                    Some((ax, ay, az)) => ocs_to_wcs([rx, ry, lz], ax, ay, az),
+                                    None => [rx, ry, lz],
+                                };
+                                points[idx] = [
+                                    position[0] + offset[0],
+                                    position[1] + offset[1],
+                                    position[2] + offset[2],
+                                ];
+                                idx += 1;
+                            }
+                        }
+                    }
+                }
+                Aabb3::from_points(&points)
+            }
+            Self::Text {
+                position,
+                align_point,
+                height,
+                rotation,
+                text,
+                style_id,
+                extrusion,
+                ..
+            } => {
+                let char_count = strings.get(*text).map_or(1usize, |s| s.chars().count());
+                let width_factor = tables
+                    .text_styles
+                    .iter()
+                    .find(|s| s.id == *style_id)
+                    .map_or(1.0, |s| {
+                        if s.width_factor.is_finite() {
+                            s.width_factor
+                        } else {
+                            1.0
+                        }
+                    });
+                let est_width = max_f64(1.0, char_count as f64)
+                    * *height
+                    * max_f64(1.0, abs_f64(width_factor))
+                    * 1.25;
+                let y_min = -0.35 * *height;
+                let y_max = 1.25 * *height;
+                let local_corners = [
+                    [0.0, y_min],
+                    [est_width, y_min],
+                    [est_width, y_max],
+                    [0.0, y_max],
+                ];
+
+                let (sin_r, cos_r) = sin_cos_f64(*rotation);
+                let basis = normalize_extrusion(*extrusion).map(arbitrary_axis_basis);
+                let mut world_corners = [[0.0_f64; 3]; 4];
+                for (i, &[lx, ly]) in local_corners.iter().enumerate() {
+                    let rx = lx * cos_r - ly * sin_r;
+                    let ry = lx * sin_r + ly * cos_r;
+                    let offset = match basis {
+                        Some((ax, ay, az)) => ocs_to_wcs([rx, ry, 0.0], ax, ay, az),
+                        None => [rx, ry, 0.0],
+                    };
+                    world_corners[i] = [
+                        position[0] + offset[0],
+                        position[1] + offset[1],
+                        position[2] + offset[2],
+                    ];
+                }
+
+                let mut aabb = Aabb3::from_points(&world_corners)?;
+                if let Some(ap) = align_point {
+                    aabb = aabb.union(&Aabb3::from_point(*ap)?);
+                }
+                Ok(aabb)
+            }
+            _ => self.aabb(),
+        }
+    }
 }
 
 /// Complete CADF v0.1 entity combining common properties and geometry.
@@ -929,10 +1087,20 @@ impl Entity {
         self.geometry.validate()
     }
 
-    /// Computes a sound conservative 3D world [`Aabb3`] for this entity.
+    /// Computes a sound conservative 3D world [`Aabb3`] for this entity without table/string context.
+    ///
+    /// Callers with [`CoreTables`] and [`StringPool`] access should prefer
+    /// [`Entity::aabb_with_context`] so [`EntityGeometry::BlockInsert`] and
+    /// [`EntityGeometry::Text`] bounds reflect block definitions and text strings.
     pub fn aabb(&self) -> Result<Aabb3> {
         self.common.validate()?;
         self.geometry.aabb()
+    }
+
+    /// Computes a sound 3D world [`Aabb3`] for this entity using [`CoreTables`] and [`StringPool`].
+    pub fn aabb_with_context(&self, tables: &CoreTables, strings: &StringPool) -> Result<Aabb3> {
+        self.common.validate()?;
+        self.geometry.aabb_with_context(tables, strings)
     }
 }
 
@@ -1977,24 +2145,191 @@ fn validate_sparse_extrusion(extrusion: Option<[f64; 3]>) -> Result<()> {
     Ok(())
 }
 
-fn planar_points_aabb(
-    mut iter: impl Iterator<Item = [f64; 2]>,
+fn planar_polyline_aabb(
+    vertices: &[[f64; 2]],
+    bulges: &[(u32, f64)],
+    closed: bool,
     elevation: f64,
     extrusion: Option<[f64; 3]>,
 ) -> Result<Aabb3> {
-    let first = iter
-        .next()
+    let first = *vertices
+        .first()
         .ok_or(Error::InvalidData("planar entity requires >= 1 vertex"))?;
     let mut min_x = first[0];
     let mut max_x = first[0];
     let mut min_y = first[1];
     let mut max_y = first[1];
-    for p in iter {
+    for &p in &vertices[1..] {
         min_x = min_f64(min_x, p[0]);
         max_x = max_f64(max_x, p[0]);
         min_y = min_f64(min_y, p[1]);
         max_y = max_f64(max_y, p[1]);
     }
+    if vertices.len() >= 2 {
+        for &(idx, bulge) in bulges {
+            if bulge == 0.0 {
+                continue;
+            }
+            let i = idx as usize;
+            let next = if i + 1 < vertices.len() {
+                Some(i + 1)
+            } else if closed && i + 1 == vertices.len() {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(j) = next {
+                expand_bulge_segment_2d(
+                    vertices[i],
+                    vertices[j],
+                    bulge,
+                    &mut min_x,
+                    &mut max_x,
+                    &mut min_y,
+                    &mut max_y,
+                )?;
+            }
+        }
+    }
+    planar_rect_to_aabb(min_x, max_x, min_y, max_y, elevation, extrusion)
+}
+
+fn planar_hatch_aabb(
+    loops: &[HatchLoop],
+    elevation: f64,
+    extrusion: Option<[f64; 3]>,
+) -> Result<Aabb3> {
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    for l in loops {
+        for &p in &l.vertices {
+            bounds = Some(match bounds {
+                Some((min_x, max_x, min_y, max_y)) => (
+                    min_f64(min_x, p[0]),
+                    max_f64(max_x, p[0]),
+                    min_f64(min_y, p[1]),
+                    max_f64(max_y, p[1]),
+                ),
+                None => (p[0], p[0], p[1], p[1]),
+            });
+        }
+        if l.vertices.len() >= 2 {
+            if let Some((ref mut min_x, ref mut max_x, ref mut min_y, ref mut max_y)) = bounds {
+                for &(idx, bulge) in &l.bulges {
+                    if bulge == 0.0 {
+                        continue;
+                    }
+                    let i = idx as usize;
+                    if i < l.vertices.len() {
+                        let j = (i + 1) % l.vertices.len();
+                        expand_bulge_segment_2d(
+                            l.vertices[i],
+                            l.vertices[j],
+                            bulge,
+                            min_x,
+                            max_x,
+                            min_y,
+                            max_y,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    let (min_x, max_x, min_y, max_y) =
+        bounds.ok_or(Error::InvalidData("planar entity requires >= 1 vertex"))?;
+    planar_rect_to_aabb(min_x, max_x, min_y, max_y, elevation, extrusion)
+}
+
+/// Expands a 2D bounding rectangle by the exact analytical cardinal extrema of a CAD bulge arc
+/// segment `(p0 -> p1)` with `bulge = tan(theta / 4)`.
+///
+/// Uses pure algebraic 2D cross-product half-plane tests (zero trig, 100% `no_std`).
+fn expand_bulge_segment_2d(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    bulge: f64,
+    min_x: &mut f64,
+    max_x: &mut f64,
+    min_y: &mut f64,
+    max_y: &mut f64,
+) -> Result<()> {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let chord = hypot_f64(dx, dy);
+    if chord == 0.0 {
+        return Ok(());
+    }
+    if !chord.is_finite() {
+        return Err(Error::InvalidData("bulge chord length overflow"));
+    }
+
+    let abs_b = abs_f64(bulge);
+    let mx = p0[0] + dx * 0.5;
+    let my = p0[1] + dy * 0.5;
+    let k = 0.25 * (1.0 / bulge - bulge);
+    let cx = mx - dy * k;
+    let cy = my + dx * k;
+    let r = 0.25 * chord * (1.0 / abs_b + abs_b);
+
+    if !cx.is_finite() || !cy.is_finite() || !r.is_finite() {
+        if abs_b <= 1.0 {
+            // Tiny bulge near straight line: sagitta upper bound is |b| * chord / 2.
+            let sag = 0.5 * abs_b * chord;
+            if sag.is_finite() {
+                *min_x = min_f64(*min_x, min_f64(p0[0], p1[0]) - sag);
+                *max_x = max_f64(*max_x, max_f64(p0[0], p1[0]) + sag);
+                *min_y = min_f64(*min_y, min_f64(p0[1], p1[1]) - sag);
+                *max_y = max_f64(*max_y, max_f64(p0[1], p1[1]) + sag);
+                return Ok(());
+            }
+        }
+        return Err(Error::InvalidData("bulge arc parameters overflow f64"));
+    }
+
+    let ux = p0[0] - cx;
+    let uy = p0[1] - cy;
+    let vx = p1[0] - cx;
+    let vy = p1[1] - cy;
+
+    let is_ccw = bulge > 0.0;
+    let is_major = abs_b > 1.0;
+
+    // Test all 4 cardinal unit directions w = (wx, wy) on the directed arc from u to v.
+    const CARDINALS: [(f64, f64); 4] = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+    for &(wx, wy) in &CARDINALS {
+        let cross_uw = ux * wy - uy * wx;
+        let cross_wv = wx * vy - wy * vx;
+        let on_arc = if is_ccw {
+            if is_major {
+                cross_uw >= 0.0 || cross_wv >= 0.0
+            } else {
+                cross_uw >= 0.0 && cross_wv >= 0.0
+            }
+        } else if is_major {
+            cross_uw <= 0.0 || cross_wv <= 0.0
+        } else {
+            cross_uw <= 0.0 && cross_wv <= 0.0
+        };
+        if on_arc {
+            let qx = cx + r * wx;
+            let qy = cy + r * wy;
+            *min_x = min_f64(*min_x, qx);
+            *max_x = max_f64(*max_x, qx);
+            *min_y = min_f64(*min_y, qy);
+            *max_y = max_f64(*max_y, qy);
+        }
+    }
+    Ok(())
+}
+
+fn planar_rect_to_aabb(
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    elevation: f64,
+    extrusion: Option<[f64; 3]>,
+) -> Result<Aabb3> {
     if let Some(n) = normalize_extrusion(extrusion) {
         // Transform the 4 OCS corners using the Arbitrary Axis Algorithm into WCS.
         let (ax, ay, az) = arbitrary_axis_basis(n);
@@ -2186,6 +2521,100 @@ pub(crate) fn sqrt_f64(x: f64) -> f64 {
     }
 }
 
+/// Overflow-safe `no_std` Euclidean 2D norm `sqrt(dx^2 + dy^2)`.
+#[must_use]
+fn hypot_f64(dx: f64, dy: f64) -> f64 {
+    let ax = abs_f64(dx);
+    let ay = abs_f64(dy);
+    let m = max_f64(ax, ay);
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    let rx = ax / m;
+    let ry = ay / m;
+    m * sqrt_f64(rx * rx + ry * ry)
+}
+
+/// Exact bit-level `no_std` IEEE-754 `floor(x)` without `libm` dependency.
+#[must_use]
+pub(crate) fn floor_f64(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let bits = x.to_bits();
+    let sign = (bits >> 63) != 0;
+    let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
+    if exp < 0 {
+        return if sign { -1.0 } else { 0.0 };
+    }
+    if exp >= 52 {
+        return x;
+    }
+    let frac_mask = (1u64 << (52 - exp)) - 1;
+    let trunc = f64::from_bits(bits & !frac_mask);
+    if sign && (bits & frac_mask) != 0 {
+        trunc - 1.0
+    } else {
+        trunc
+    }
+}
+
+/// Deterministic pure-Rust `no_std` `(sin(angle), cos(angle))` with `< 1e-15` accuracy.
+#[must_use]
+pub(crate) fn sin_cos_f64(angle: f64) -> (f64, f64) {
+    if !angle.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if angle == 0.0 {
+        return (0.0, 1.0);
+    }
+
+    // Cody-Waite 3-part split of PI/2 (exact to 99 bits).
+    let pio2_hi = f64::from_bits(0x3FF9_21FB_5440_0000);
+    let pio2_mid = f64::from_bits(0x3DD0_B461_1A60_0000);
+    let pio2_lo = f64::from_bits(0x3BA3_198A_2E03_7073);
+
+    // Guard against i64 overflow for extreme angles.
+    let x = if abs_f64(angle) > 1.0e9 {
+        let turns = floor_f64(angle / core::f64::consts::TAU);
+        angle - turns * core::f64::consts::TAU
+    } else {
+        angle
+    };
+
+    let n_f = floor_f64(x * core::f64::consts::FRAC_2_PI + 0.5);
+    let n = n_f as i64;
+    let r = ((x - n_f * pio2_hi) - n_f * pio2_mid) - n_f * pio2_lo;
+    let r2 = r * r;
+
+    // Degree-15 / degree-16 Taylor polynomials on [-PI/4, PI/4] (< 1e-16 truncation error).
+    let s = r
+        * (1.0
+            + r2 * (-1.0 / 6.0
+                + r2 * (1.0 / 120.0
+                    + r2 * (-1.0 / 5_040.0
+                        + r2 * (1.0 / 362_880.0
+                            + r2 * (-1.0 / 39_916_800.0
+                                + r2 * (1.0 / 6_227_020_800.0
+                                    + r2 * (-1.0 / 1_307_674_368_000.0))))))));
+    let c = 1.0
+        + r2 * (-0.5
+            + r2 * (1.0 / 24.0
+                + r2 * (-1.0 / 720.0
+                    + r2 * (1.0 / 40_320.0
+                        + r2 * (-1.0 / 3_628_800.0
+                            + r2 * (1.0 / 479_001_600.0
+                                + r2 * (-1.0 / 87_178_291_200.0
+                                    + r2 * (1.0 / 20_922_789_888_000.0))))))));
+
+    match n.rem_euclid(4) {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
 struct SchemaCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -2246,5 +2675,53 @@ impl<'a> SchemaCursor<'a> {
     fn read_finite_f64(&mut self, label: &'static str) -> Result<f64> {
         let val = f64::from_le_bytes(self.read_exact::<8>()?);
         validate_finite_f64(val, label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_std_floor_and_sin_cos_accuracy() {
+        assert_eq!(floor_f64(0.0), 0.0);
+        assert_eq!(floor_f64(2.7), 2.0);
+        assert_eq!(floor_f64(2.0), 2.0);
+        assert_eq!(floor_f64(-2.7), -3.0);
+        assert_eq!(floor_f64(-2.0), -2.0);
+        assert_eq!(floor_f64(-0.1), -1.0);
+        assert_eq!(floor_f64(0.1), 0.0);
+
+        let angles = [
+            -1000.5,
+            -core::f64::consts::TAU,
+            -core::f64::consts::PI,
+            -core::f64::consts::FRAC_PI_2,
+            -0.37,
+            0.0,
+            0.25,
+            core::f64::consts::FRAC_PI_4,
+            core::f64::consts::FRAC_PI_2,
+            core::f64::consts::PI,
+            3.0 * core::f64::consts::FRAC_PI_2,
+            core::f64::consts::TAU,
+            123.456,
+            10_000.123,
+        ];
+        for &a in &angles {
+            let (s, c) = sin_cos_f64(a);
+            assert!(
+                abs_f64(s * s + c * c - 1.0) < 1e-12,
+                "unit circle failed for {a}"
+            );
+            #[cfg(feature = "std")]
+            {
+                let (es, ec) = a.sin_cos();
+                assert!(
+                    (s - es).abs() < 1e-12 && (c - ec).abs() < 1e-12,
+                    "sin_cos_f64({a}) mismatch: got ({s}, {c}) vs ({es}, {ec})"
+                );
+            }
+        }
     }
 }

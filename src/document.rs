@@ -30,8 +30,8 @@ use crate::limits::{
 };
 use crate::schema::{Aabb3, Entity, EntityGeometry, EntityId, EntityKind};
 use crate::spatial::{
-    partition_space_with_custom_entities, LayerSummary, PackedRTree, PartitionConfig, SpatialTier,
-    SpatialTile, SpatialTileHeader,
+    partition_space_with_custom_entities_with_context, LayerSummary, PackedRTree, PartitionConfig,
+    SpatialTier, SpatialTile, SpatialTileHeader, MAX_LOCAL_TILE_SLOTS,
 };
 use crate::tables::{
     BlockDefinition, BlockId, CoreTables, Layer, LayerId, Layout, Linetype, LinetypeId, Metadata,
@@ -514,10 +514,12 @@ impl Document {
                 continue;
             }
 
-            let partitioned = partition_space_with_custom_entities(
+            let partitioned = partition_space_with_custom_entities_with_context(
                 space_id,
                 core_for_space,
                 custom_for_space,
+                &self.tables,
+                &self.strings,
                 partition_config,
             )?;
 
@@ -526,6 +528,7 @@ impl Document {
             if let Some(oversized) = &partitioned.oversized {
                 let tile_id = oversized_tile_chunk_id(space_id);
                 let wire_tile = SpatialTile {
+                    tile_slot: 0,
                     header: SpatialTileHeader {
                         space_id: oversized.header.space_id,
                         tier: SpatialTier::Oversized,
@@ -550,16 +553,15 @@ impl Document {
             }
 
             let base_local_id = local_tile_chunk_id(space_id, 0);
-            for (idx, local) in partitioned.local_tiles.iter().enumerate() {
-                let idx_u32 = u32::try_from(idx)
-                    .map_err(|_| Error::InvalidData("local tile index exceeds u32"))?;
-                if idx_u32 >= 0x00FF_FFFD {
+            for local in &partitioned.local_tiles {
+                if local.tile_slot >= MAX_LOCAL_TILE_SLOTS {
                     return Err(Error::InvalidData(
-                        "local tile count exceeds 24-bit per-space namespace",
+                        "local tile slot exceeds 24-bit per-space namespace",
                     ));
                 }
-                let tile_id = local_tile_chunk_id(space_id, idx_u32);
+                let tile_id = local_tile_chunk_id(space_id, local.tile_slot);
                 let wire_tile = SpatialTile {
+                    tile_slot: local.tile_slot,
                     header: SpatialTileHeader {
                         space_id: local.header.space_id,
                         tier: SpatialTier::LocalHilbert,
@@ -1146,6 +1148,10 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
     // 4. Verify intra-tile monotonic (draw_order, entity_id), tile AABBs, layer summaries, and collect entities
     let mut all_core_entities: Vec<Entity> = Vec::new();
     let mut seen_core_entity_ids: BTreeSet<EntityId> = BTreeSet::new();
+    let default_tables = CoreTables::default();
+    let default_strings = StringPool::new();
+    let verify_tables = tables.as_ref().unwrap_or(&default_tables);
+    let verify_strings = strings.as_ref().unwrap_or(&default_strings);
 
     for (&chunk_id, tile) in &decoded_tiles {
         for pair in tile.entities.windows(2) {
@@ -1173,7 +1179,7 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
                     ),
                 );
             }
-            match entity.aabb() {
+            match entity.aabb_with_context(verify_tables, verify_strings) {
                 Ok(ent_aabb) => {
                     if !aabb_encloses(&tile.header.aabb, &ent_aabb) {
                         report.push_error(

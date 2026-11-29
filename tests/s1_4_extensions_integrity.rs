@@ -156,6 +156,7 @@ fn custom_entity_envelope_foreign_transform_rebuilds_rtree_and_protects_immutabl
         target_tile_entities: 1,
         oversized_diagonal_multiplier: 1000.0,
         explicit_tile_extent: Some(100.0),
+        ..PartitionConfig::default()
     };
 
     // Before transform: R-tree finds custom entity at old AABB and NOT at new AABB.

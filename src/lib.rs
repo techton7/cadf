@@ -120,11 +120,13 @@ pub use schema::{
     ENTITY_TILE_VERSION, MAX_SPLINE_DEGREE,
 };
 pub use spatial::{
-    merge_visible_tiles, partition_space_entities, partition_space_with_custom_entities,
+    merge_visible_tiles, partition_space_entities, partition_space_entities_with_context,
+    partition_space_with_custom_entities, partition_space_with_custom_entities_with_context,
     xy_to_hilbert, CombinedSpatialTile, LayerSummary, PackedRTree, PartitionConfig,
     PartitionedSpace, PartitionedSpaceWithCustom, RTreeLeafEntry, SpatialTier, SpatialTile,
-    SpatialTileHeader, DEFAULT_OVERSIZED_MULTIPLIER, DEFAULT_TARGET_TILE_ENTITIES,
-    RTREE_BRANCHING_FACTOR, RTREE_MAGIC, SPATIAL_SCHEMA_VERSION, SPATIAL_TILE_MAGIC,
+    SpatialTileHeader, DEFAULT_MAX_TILE_ENTITIES, DEFAULT_OVERSIZED_MULTIPLIER,
+    DEFAULT_TARGET_TILE_ENTITIES, RTREE_BRANCHING_FACTOR, RTREE_MAGIC, SPATIAL_SCHEMA_VERSION,
+    SPATIAL_TILE_MAGIC,
 };
 pub use tables::{
     BlockDefinition, BlockId, Color, CoreTables, Layer, LayerFlags, LayerId, Layout, LayoutKind,

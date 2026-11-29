@@ -1,17 +1,21 @@
 //! 2-Tier Hilbert spatial partitioning, layer bitmask summaries, Packed Hilbert R-tree,
 //! and deterministic K-way draw-order merge for CADF v0.1.
 
-use alloc::collections::BinaryHeap;
+use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 use crate::error::{Error, Result};
 use crate::extensions::CustomEntityEnvelope;
+use crate::hash::xxh3_64;
 use crate::limits::{try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget};
 use crate::schema::{
-    decode_tile_entities, encode_tile_entities, max_f64, sqrt_f64, Aabb3, Entity, EntityId,
+    decode_tile_entities, encode_tile_entities, floor_f64, max_f64, sqrt_f64, Aabb3, Entity,
+    EntityId,
 };
-use crate::tables::{validate_finite_f64, validate_finite_point3, LayerId, SpaceId};
+use crate::tables::{
+    validate_finite_f64, validate_finite_point3, CoreTables, LayerId, SpaceId, StringPool,
+};
 
 /// Four-byte magic prefix for an encoded [`SpatialTileHeader`].
 pub const SPATIAL_TILE_MAGIC: [u8; 4] = *b"CSPT";
@@ -25,8 +29,20 @@ pub const SPATIAL_SCHEMA_VERSION: u16 = 1;
 /// Default target number of entities per Tier 1 local Hilbert tile.
 pub const DEFAULT_TARGET_TILE_ENTITIES: usize = 2048;
 
+/// Default maximum number of entities in a single stable Hilbert bucket before sub-bucketing (`4096`).
+pub const DEFAULT_MAX_TILE_ENTITIES: usize = DEFAULT_TARGET_TILE_ENTITIES * 2;
+
 /// Default oversized entity diagonal multiplier relative to target tile extent (`2.0x`).
 pub const DEFAULT_OVERSIZED_MULTIPLIER: f64 = 2.0;
+
+/// Maximum per-space Tier 1 `tile_slot` count (`0..0x00FF_FFFD`, staying inside the 24-bit per-space namespace).
+pub(crate) const MAX_LOCAL_TILE_SLOTS: u32 = 0x00FF_FFFD;
+
+/// Upper bound of primary Hilbert slots (`2^20` cells x `8` sub-slots = `0x0080_0000`).
+const PRIMARY_SLOT_LIMIT: u32 = 1 << 23;
+
+/// Number of deterministic overflow slots (`[0x0080_0000 .. 0x00FF_FFFD)`).
+const OVERFLOW_SLOT_COUNT: u32 = MAX_LOCAL_TILE_SLOTS - PRIMARY_SLOT_LIMIT;
 
 /// Fixed branching factor for [`PackedRTree`].
 pub const RTREE_BRANCHING_FACTOR: usize = 16;
@@ -332,6 +348,9 @@ impl SpatialTileHeader {
 /// Complete space-scoped spatial tile pairing its header and draw-order-sorted entities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpatialTile {
+    /// Stable per-space tile slot (`0..0x00FF_FFFD`) used to derive deterministic chunk IDs
+    /// via [`crate::document::local_tile_chunk_id`]. Not encoded in the tile wire payload.
+    pub tile_slot: u32,
     /// Tile spatial and layer metadata header.
     pub header: SpatialTileHeader,
     /// Entities sorted ascending by `(draw_order, entity_id)`.
@@ -380,11 +399,15 @@ impl SpatialTile {
                 "decoded entity count does not match SpatialTileHeader",
             ));
         }
-        Ok(Self { header, entities })
+        Ok(Self {
+            tile_slot: 0,
+            header,
+            entities,
+        })
     }
 }
 
-/// Configuration for [`partition_space_entities`].
+/// Configuration for [`partition_space_entities`] and [`partition_space_with_custom_entities`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PartitionConfig {
     /// Target number of entities per Tier 1 local Hilbert tile (default: `2048`).
@@ -393,6 +416,12 @@ pub struct PartitionConfig {
     pub oversized_diagonal_multiplier: f64,
     /// Optional explicit tile extent in world units; when `None`, derived robustly from local entity distribution.
     pub explicit_tile_extent: Option<f64>,
+    /// Optional explicit world-space grid cell size for stable Hilbert prefix bucketing.
+    /// When `None`, automatically snapped to a power of 2 derived from the space extent.
+    pub stable_cell_size: Option<f64>,
+    /// Maximum entities allowed in a single stable grid bucket before deterministic sub-bucketing
+    /// splits it (default: `2 * DEFAULT_TARGET_TILE_ENTITIES`).
+    pub max_tile_entities: usize,
 }
 
 impl Default for PartitionConfig {
@@ -401,6 +430,8 @@ impl Default for PartitionConfig {
             target_tile_entities: DEFAULT_TARGET_TILE_ENTITIES,
             oversized_diagonal_multiplier: DEFAULT_OVERSIZED_MULTIPLIER,
             explicit_tile_extent: None,
+            stable_cell_size: None,
+            max_tile_entities: DEFAULT_MAX_TILE_ENTITIES,
         }
     }
 }
@@ -410,8 +441,27 @@ impl Default for PartitionConfig {
 pub struct PartitionedSpace {
     /// Optional Tier 0 tile holding oversized/spanning entities sorted by `(draw_order, entity_id)`.
     pub oversized: Option<SpatialTile>,
-    /// Tier 1 Hilbert-clustered local tiles, each sorted internally by `(draw_order, entity_id)`.
+    /// Tier 1 Hilbert-clustered local tiles sorted by `tile_slot`, each sorted internally by `(draw_order, entity_id)`.
     pub local_tiles: Vec<SpatialTile>,
+}
+
+impl PartitionedSpace {
+    /// Builds a [`PackedRTree`] over all Tier 1 `local_tiles`, assigning chunk IDs
+    /// `base_chunk_id + tile.tile_slot`.
+    pub fn build_rtree(&self, base_chunk_id: u64) -> Result<PackedRTree> {
+        let mut leaves = try_vec_with_capacity::<RTreeLeafEntry>(self.local_tiles.len())?;
+        for tile in &self.local_tiles {
+            let chunk_id = base_chunk_id
+                .checked_add(u64::from(tile.tile_slot))
+                .ok_or(Error::InvalidData("rtree chunk_id overflow"))?;
+            leaves.push(RTreeLeafEntry {
+                chunk_id,
+                aabb: tile.header.aabb,
+                layer_summary: tile.header.layer_summary.clone(),
+            });
+        }
+        PackedRTree::build(&leaves)
+    }
 }
 
 /// Partitions a space's entities into Tier 0 (`Oversized`) and Tier 1 (`LocalHilbert`) tiles.
@@ -419,32 +469,37 @@ pub struct PartitionedSpace {
 /// Guarantees:
 /// - Entities whose AABB diagonal exceeds `oversized_diagonal_multiplier * tile_extent` are placed
 ///   in Tier 0 without geometric splitting, preventing giant entities from bloating Tier 1 MBRs.
-/// - Remaining local entities are ordered by 2D Hilbert curve key of AABB centroid and grouped
-///   into Tier 1 tiles of size `config.target_tile_entities`.
+/// - Remaining local entities are grouped into stable power-of-2 Hilbert grid buckets with
+///   deterministic `tile_slot` assignments so localized edits do not shift unrelated tile IDs.
 /// - Entities inside **every** tile (Tier 0 and Tier 1) are sorted ascending by `(draw_order, entity_id)`.
 pub fn partition_space_entities(
     space_id: SpaceId,
     entities: Vec<Entity>,
     config: &PartitionConfig,
 ) -> Result<PartitionedSpace> {
-    if config.target_tile_entities == 0 {
-        return Err(Error::InvalidData("target_tile_entities must be >= 1"));
-    }
-    validate_finite_f64(
-        config.oversized_diagonal_multiplier,
-        "partition.oversized_diagonal_multiplier",
-    )?;
-    if config.oversized_diagonal_multiplier <= 0.0 {
-        return Err(Error::InvalidData(
-            "oversized_diagonal_multiplier must be > 0",
-        ));
-    }
-    if let Some(ext) = config.explicit_tile_extent {
-        validate_finite_f64(ext, "partition.explicit_tile_extent")?;
-        if ext <= 0.0 {
-            return Err(Error::InvalidData("explicit_tile_extent must be > 0"));
-        }
-    }
+    partition_space_entities_inner(space_id, entities, None, config)
+}
+
+/// Partitions a space's entities using [`CoreTables`] and [`StringPool`] context so
+/// [`crate::schema::EntityGeometry::BlockInsert`] and [`crate::schema::EntityGeometry::Text`]
+/// AABBs reflect their full transformed extents.
+pub fn partition_space_entities_with_context(
+    space_id: SpaceId,
+    entities: Vec<Entity>,
+    tables: &CoreTables,
+    strings: &StringPool,
+    config: &PartitionConfig,
+) -> Result<PartitionedSpace> {
+    partition_space_entities_inner(space_id, entities, Some((tables, strings)), config)
+}
+
+fn partition_space_entities_inner(
+    space_id: SpaceId,
+    entities: Vec<Entity>,
+    context: Option<(&CoreTables, &StringPool)>,
+    config: &PartitionConfig,
+) -> Result<PartitionedSpace> {
+    validate_partition_config(config)?;
 
     if entities.is_empty() {
         return Ok(PartitionedSpace {
@@ -457,44 +512,17 @@ pub fn partition_space_entities(
     let mut items = try_vec_with_capacity::<(Entity, Aabb3, f64)>(entities.len())?;
     let mut diagonals = try_vec_with_capacity::<f64>(entities.len())?;
     for entity in entities {
-        let aabb = entity.aabb()?;
+        let aabb = match context {
+            Some((tables, strings)) => entity.aabb_with_context(tables, strings)?,
+            None => entity.aabb()?,
+        };
         let diag = aabb.diagonal();
         validate_finite_f64(diag, "entity.aabb.diagonal")?;
         diagonals.push(diag);
         items.push((entity, aabb, diag));
     }
 
-    // Determine local tile extent robustly without giant outliers skewing the estimate.
-    let tile_extent = if let Some(ext) = config.explicit_tile_extent {
-        ext
-    } else {
-        diagonals.sort_unstable_by(f64::total_cmp);
-        let median_diag = diagonals[diagonals.len() / 2];
-        let outlier_cutoff = max_f64(median_diag * 10.0, 1e-6);
-
-        let mut cluster_aabb: Option<Aabb3> = None;
-        for &(_, ref aabb, diag) in &items {
-            if diag <= outlier_cutoff {
-                cluster_aabb = Some(match cluster_aabb {
-                    Some(cur) => cur.union(aabb),
-                    None => *aabb,
-                });
-            }
-        }
-        let ref_aabb = match cluster_aabb {
-            Some(b) => b,
-            None => items[0].1,
-        };
-        let ext = ref_aabb.extent();
-        let local_span = max_f64(ext[0], ext[1]);
-        let num_tiles = items.len().div_ceil(config.target_tile_entities);
-        if num_tiles <= 1 {
-            max_f64(local_span, median_diag)
-        } else {
-            max_f64(local_span / sqrt_f64(num_tiles as f64), median_diag)
-        }
-    };
-
+    let tile_extent = compute_tile_extent(&items, &mut diagonals, config);
     let oversized_threshold = config.oversized_diagonal_multiplier * tile_extent;
 
     let mut oversized_items: Vec<(Entity, Aabb3)> = Vec::new();
@@ -515,47 +543,25 @@ pub fn partition_space_entities(
         Some(build_tile(
             space_id,
             SpatialTier::Oversized,
+            0,
             oversized_items,
         )?)
     };
 
-    // Build Tier 1 Hilbert-clustered tiles.
+    // Build Tier 1 stable Hilbert-bucketed tiles.
     let mut local_tiles = Vec::new();
     if !local_items.is_empty() {
-        let mut local_bounds = local_items[0].1;
-        for (_, aabb) in &local_items[1..] {
-            local_bounds = local_bounds.union(aabb);
-        }
-        let span_x = local_bounds.max[0] - local_bounds.min[0];
-        let span_y = local_bounds.max[1] - local_bounds.min[1];
-
-        let mut keyed = try_vec_with_capacity::<(u32, EntityId, Entity, Aabb3)>(local_items.len())?;
-        for (entity, aabb) in local_items {
-            let c = aabb.centroid();
-            let hx = quantize_coord_u16(c[0], local_bounds.min[0], span_x);
-            let hy = quantize_coord_u16(c[1], local_bounds.min[1], span_y);
-            let hkey = xy_to_hilbert(u32::from(hx), u32::from(hy));
-            let eid = entity.common.entity_id;
-            keyed.push((hkey, eid, entity, aabb));
-        }
-
-        // Deterministic Hilbert sort.
-        keyed.sort_unstable_by_key(|&(hkey, eid, _, _)| (hkey, eid));
-
-        let mut iter = keyed.into_iter();
-        loop {
-            let mut batch: Vec<(Entity, Aabb3)> = Vec::new();
-            for _ in 0..config.target_tile_entities {
-                if let Some((_, _, entity, aabb)) = iter.next() {
-                    batch.push((entity, aabb));
-                } else {
-                    break;
-                }
-            }
-            if batch.is_empty() {
-                break;
-            }
-            local_tiles.push(build_tile(space_id, SpatialTier::LocalHilbert, batch)?);
+        let cell_size = resolve_stable_cell_size(tile_extent, config);
+        let buckets = bucket_local_items(local_items, cell_size, config, |e: &Entity| {
+            e.common.entity_id
+        })?;
+        for (tile_slot, batch) in buckets {
+            local_tiles.push(build_tile(
+                space_id,
+                SpatialTier::LocalHilbert,
+                tile_slot,
+                batch,
+            )?);
         }
     }
 
@@ -568,6 +574,7 @@ pub fn partition_space_entities(
 fn build_tile(
     space_id: SpaceId,
     tier: SpatialTier,
+    tile_slot: u32,
     mut items: Vec<(Entity, Aabb3)>,
 ) -> Result<SpatialTile> {
     // Mandatory intra-tile sort by (draw_order, entity_id) ascending.
@@ -589,6 +596,7 @@ fn build_tile(
         .map_err(|_| Error::InvalidData("tile entity count exceeds u32"))?;
 
     Ok(SpatialTile {
+        tile_slot,
         header: SpatialTileHeader {
             space_id,
             tier,
@@ -608,6 +616,8 @@ fn build_tile(
 /// frozen/hidden layer skipping remain accurate when custom entities are transformed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CombinedSpatialTile {
+    /// Stable per-space tile slot (`0..0x00FF_FFFD`) used to derive deterministic chunk IDs.
+    pub tile_slot: u32,
     /// Tile spatial and layer metadata header covering both core and custom entities.
     pub header: SpatialTileHeader,
     /// Core entities in this tile, sorted ascending by `(draw_order, entity_id)`.
@@ -621,18 +631,18 @@ pub struct CombinedSpatialTile {
 pub struct PartitionedSpaceWithCustom {
     /// Optional Tier 0 tile holding oversized core and custom entities.
     pub oversized: Option<CombinedSpatialTile>,
-    /// Tier 1 Hilbert-clustered local tiles.
+    /// Tier 1 stable Hilbert-bucketed local tiles sorted ascending by `tile_slot`.
     pub local_tiles: Vec<CombinedSpatialTile>,
 }
 
 impl PartitionedSpaceWithCustom {
-    /// Builds a [`PackedRTree`] over all Tier 1 `local_tiles`, assigning sequential chunk IDs
-    /// `base_chunk_id + tile_index`.
+    /// Builds a [`PackedRTree`] over all Tier 1 `local_tiles`, assigning chunk IDs
+    /// `base_chunk_id + tile.tile_slot`.
     pub fn build_rtree(&self, base_chunk_id: u64) -> Result<PackedRTree> {
         let mut leaves = try_vec_with_capacity::<RTreeLeafEntry>(self.local_tiles.len())?;
-        for (idx, tile) in self.local_tiles.iter().enumerate() {
+        for tile in &self.local_tiles {
             let chunk_id = base_chunk_id
-                .checked_add(idx as u64)
+                .checked_add(u64::from(tile.tile_slot))
                 .ok_or(Error::InvalidData("rtree chunk_id overflow"))?;
             leaves.push(RTreeLeafEntry {
                 chunk_id,
@@ -685,24 +695,37 @@ pub fn partition_space_with_custom_entities(
     custom_entities: Vec<CustomEntityEnvelope>,
     config: &PartitionConfig,
 ) -> Result<PartitionedSpaceWithCustom> {
-    if config.target_tile_entities == 0 {
-        return Err(Error::InvalidData("target_tile_entities must be >= 1"));
-    }
-    validate_finite_f64(
-        config.oversized_diagonal_multiplier,
-        "partition.oversized_diagonal_multiplier",
-    )?;
-    if config.oversized_diagonal_multiplier <= 0.0 {
-        return Err(Error::InvalidData(
-            "oversized_diagonal_multiplier must be > 0",
-        ));
-    }
-    if let Some(ext) = config.explicit_tile_extent {
-        validate_finite_f64(ext, "partition.explicit_tile_extent")?;
-        if ext <= 0.0 {
-            return Err(Error::InvalidData("explicit_tile_extent must be > 0"));
-        }
-    }
+    partition_space_with_custom_entities_inner(space_id, entities, custom_entities, None, config)
+}
+
+/// Partitions a space's live core [`Entity`] items and [`CustomEntityEnvelope`]s using
+/// [`CoreTables`] and [`StringPool`] context for accurate [`crate::schema::EntityGeometry::BlockInsert`]
+/// and [`crate::schema::EntityGeometry::Text`] bounds.
+pub fn partition_space_with_custom_entities_with_context(
+    space_id: SpaceId,
+    entities: Vec<Entity>,
+    custom_entities: Vec<CustomEntityEnvelope>,
+    tables: &CoreTables,
+    strings: &StringPool,
+    config: &PartitionConfig,
+) -> Result<PartitionedSpaceWithCustom> {
+    partition_space_with_custom_entities_inner(
+        space_id,
+        entities,
+        custom_entities,
+        Some((tables, strings)),
+        config,
+    )
+}
+
+fn partition_space_with_custom_entities_inner(
+    space_id: SpaceId,
+    entities: Vec<Entity>,
+    custom_entities: Vec<CustomEntityEnvelope>,
+    context: Option<(&CoreTables, &StringPool)>,
+    config: &PartitionConfig,
+) -> Result<PartitionedSpaceWithCustom> {
+    validate_partition_config(config)?;
 
     let matching_custom: Vec<CustomEntityEnvelope> = custom_entities
         .into_iter()
@@ -727,7 +750,10 @@ pub fn partition_space_with_custom_entities(
     let mut diagonals = try_vec_with_capacity::<f64>(total_len)?;
 
     for entity in entities {
-        let aabb = entity.aabb()?;
+        let aabb = match context {
+            Some((tables, strings)) => entity.aabb_with_context(tables, strings)?,
+            None => entity.aabb()?,
+        };
         let diag = aabb.diagonal();
         validate_finite_f64(diag, "entity.aabb.diagonal")?;
         diagonals.push(diag);
@@ -742,36 +768,7 @@ pub fn partition_space_with_custom_entities(
         items.push((CombinedItem::Custom(env), aabb, diag));
     }
 
-    let tile_extent = if let Some(ext) = config.explicit_tile_extent {
-        ext
-    } else {
-        diagonals.sort_unstable_by(f64::total_cmp);
-        let median_diag = diagonals[diagonals.len() / 2];
-        let outlier_cutoff = max_f64(median_diag * 10.0, 1e-6);
-
-        let mut cluster_aabb: Option<Aabb3> = None;
-        for &(_, ref aabb, diag) in &items {
-            if diag <= outlier_cutoff {
-                cluster_aabb = Some(match cluster_aabb {
-                    Some(cur) => cur.union(aabb),
-                    None => *aabb,
-                });
-            }
-        }
-        let ref_aabb = match cluster_aabb {
-            Some(b) => b,
-            None => items[0].1,
-        };
-        let ext = ref_aabb.extent();
-        let local_span = max_f64(ext[0], ext[1]);
-        let num_tiles = items.len().div_ceil(config.target_tile_entities);
-        if num_tiles <= 1 {
-            max_f64(local_span, median_diag)
-        } else {
-            max_f64(local_span / sqrt_f64(num_tiles as f64), median_diag)
-        }
-    };
-
+    let tile_extent = compute_tile_extent(&items, &mut diagonals, config);
     let oversized_threshold = config.oversized_diagonal_multiplier * tile_extent;
 
     let mut oversized_items: Vec<(CombinedItem, Aabb3)> = Vec::new();
@@ -791,48 +788,22 @@ pub fn partition_space_with_custom_entities(
         Some(build_combined_tile(
             space_id,
             SpatialTier::Oversized,
+            0,
             oversized_items,
         )?)
     };
 
     let mut local_tiles = Vec::new();
     if !local_items.is_empty() {
-        let mut local_bounds = local_items[0].1;
-        for (_, aabb) in &local_items[1..] {
-            local_bounds = local_bounds.union(aabb);
-        }
-        let span_x = local_bounds.max[0] - local_bounds.min[0];
-        let span_y = local_bounds.max[1] - local_bounds.min[1];
-
-        let mut keyed =
-            try_vec_with_capacity::<(u32, EntityId, CombinedItem, Aabb3)>(local_items.len())?;
-        for (item, aabb) in local_items {
-            let c = aabb.centroid();
-            let hx = quantize_coord_u16(c[0], local_bounds.min[0], span_x);
-            let hy = quantize_coord_u16(c[1], local_bounds.min[1], span_y);
-            let hkey = xy_to_hilbert(u32::from(hx), u32::from(hy));
-            let eid = item.entity_id();
-            keyed.push((hkey, eid, item, aabb));
-        }
-
-        keyed.sort_unstable_by_key(|&(hkey, eid, _, _)| (hkey, eid));
-
-        let mut iter = keyed.into_iter();
-        loop {
-            let mut batch: Vec<(CombinedItem, Aabb3)> = Vec::new();
-            for _ in 0..config.target_tile_entities {
-                if let Some((_, _, item, aabb)) = iter.next() {
-                    batch.push((item, aabb));
-                } else {
-                    break;
-                }
-            }
-            if batch.is_empty() {
-                break;
-            }
+        let cell_size = resolve_stable_cell_size(tile_extent, config);
+        let buckets = bucket_local_items(local_items, cell_size, config, |item: &CombinedItem| {
+            item.entity_id()
+        })?;
+        for (tile_slot, batch) in buckets {
             local_tiles.push(build_combined_tile(
                 space_id,
                 SpatialTier::LocalHilbert,
+                tile_slot,
                 batch,
             )?);
         }
@@ -847,6 +818,7 @@ pub fn partition_space_with_custom_entities(
 fn build_combined_tile(
     space_id: SpaceId,
     tier: SpatialTier,
+    tile_slot: u32,
     mut items: Vec<(CombinedItem, Aabb3)>,
 ) -> Result<CombinedSpatialTile> {
     items.sort_unstable_by_key(|(item, _)| (item.draw_order(), item.entity_id()));
@@ -875,6 +847,7 @@ fn build_combined_tile(
         .map_err(|_| Error::InvalidData("tile entity count exceeds u32"))?;
 
     Ok(CombinedSpatialTile {
+        tile_slot,
         header: SpatialTileHeader {
             space_id,
             tier,
@@ -886,6 +859,244 @@ fn build_combined_tile(
         entities,
         custom_entities,
     })
+}
+
+fn validate_partition_config(config: &PartitionConfig) -> Result<()> {
+    if config.target_tile_entities == 0 {
+        return Err(Error::InvalidData("target_tile_entities must be >= 1"));
+    }
+    if config.max_tile_entities == 0 {
+        return Err(Error::InvalidData("max_tile_entities must be >= 1"));
+    }
+    validate_finite_f64(
+        config.oversized_diagonal_multiplier,
+        "partition.oversized_diagonal_multiplier",
+    )?;
+    if config.oversized_diagonal_multiplier <= 0.0 {
+        return Err(Error::InvalidData(
+            "oversized_diagonal_multiplier must be > 0",
+        ));
+    }
+    if let Some(ext) = config.explicit_tile_extent {
+        validate_finite_f64(ext, "partition.explicit_tile_extent")?;
+        if ext <= 0.0 {
+            return Err(Error::InvalidData("explicit_tile_extent must be > 0"));
+        }
+    }
+    if let Some(cell) = config.stable_cell_size {
+        validate_finite_f64(cell, "partition.stable_cell_size")?;
+        if cell <= 0.0 {
+            return Err(Error::InvalidData("stable_cell_size must be > 0"));
+        }
+    }
+    Ok(())
+}
+
+fn compute_tile_extent<T>(
+    items: &[(T, Aabb3, f64)],
+    diagonals: &mut [f64],
+    config: &PartitionConfig,
+) -> f64 {
+    if let Some(ext) = config.explicit_tile_extent {
+        return ext;
+    }
+    diagonals.sort_unstable_by(f64::total_cmp);
+    let median_diag = diagonals[diagonals.len() / 2];
+    let outlier_cutoff = max_f64(median_diag * 10.0, 1e-6);
+
+    let mut cluster_aabb: Option<Aabb3> = None;
+    for &(_, ref aabb, diag) in items {
+        if diag <= outlier_cutoff {
+            cluster_aabb = Some(match cluster_aabb {
+                Some(cur) => cur.union(aabb),
+                None => *aabb,
+            });
+        }
+    }
+    let ref_aabb = match cluster_aabb {
+        Some(b) => b,
+        None => items[0].1,
+    };
+    let ext = ref_aabb.extent();
+    let local_span = max_f64(ext[0], ext[1]);
+    let num_tiles = items.len().div_ceil(config.target_tile_entities);
+    if num_tiles <= 1 {
+        max_f64(local_span, median_diag)
+    } else {
+        max_f64(local_span / sqrt_f64(num_tiles as f64), median_diag)
+    }
+}
+
+fn resolve_stable_cell_size(tile_extent: f64, config: &PartitionConfig) -> f64 {
+    if let Some(cell) = config.stable_cell_size {
+        cell
+    } else {
+        snap_pow2_floor(tile_extent)
+    }
+}
+
+/// Snaps a positive finite `f64` down to the nearest power of 2 via IEEE-754 exponent extraction.
+#[must_use]
+fn snap_pow2_floor(x: f64) -> f64 {
+    if x <= 0.0 || !x.is_finite() {
+        return 1.0;
+    }
+    let exp_bits = x.to_bits() & 0x7FF0_0000_0000_0000;
+    if exp_bits == 0 {
+        1.0
+    } else {
+        f64::from_bits(exp_bits)
+    }
+}
+
+fn quantize_grid_coord(coord: f64, cell_size: f64) -> i64 {
+    let q = floor_f64(coord / cell_size);
+    if !q.is_finite() {
+        return 0;
+    }
+    const MIN_GRID: f64 = -4_503_599_627_370_496.0; // -2^52
+    const MAX_GRID: f64 = 4_503_599_627_370_496.0; // +2^52
+    if q <= MIN_GRID {
+        MIN_GRID as i64
+    } else if q >= MAX_GRID {
+        MAX_GRID as i64
+    } else {
+        q as i64
+    }
+}
+
+/// Computes the 20-bit 2D Hilbert curve index for coordinates `(x, y)` on a `1024 x 1024` grid.
+#[must_use]
+fn xy_to_hilbert_10(mut x: u32, mut y: u32) -> u32 {
+    x &= 0x3FF;
+    y &= 0x3FF;
+    let mut d: u32 = 0;
+    let mut s: u32 = 1 << 9;
+    while s > 0 {
+        let rx = u32::from((x & s) != 0);
+        let ry = u32::from((y & s) != 0);
+        d = d.wrapping_add(s.wrapping_mul(s).wrapping_mul((3 * rx) ^ ry));
+        if ry == 0 {
+            if rx == 1 {
+                x = 0x3FFu32.wrapping_sub(x);
+                y = 0x3FFu32.wrapping_sub(y);
+            }
+            core::mem::swap(&mut x, &mut y);
+        }
+        s >>= 1;
+    }
+    d
+}
+
+fn allocate_tile_slot(
+    h20: u32,
+    gx: i64,
+    gy: i64,
+    sub: u32,
+    used_slots: &mut BTreeSet<u32>,
+) -> Result<u32> {
+    if sub < 8 {
+        let primary = ((h20 & 0x000F_FFFF) << 3) | sub;
+        if used_slots.insert(primary) {
+            return Ok(primary);
+        }
+    }
+    let mut key_bytes = [0u8; 20];
+    key_bytes[0..8].copy_from_slice(&gx.to_le_bytes());
+    key_bytes[8..16].copy_from_slice(&gy.to_le_bytes());
+    key_bytes[16..20].copy_from_slice(&sub.to_le_bytes());
+    let start = (xxh3_64(&key_bytes) % u64::from(OVERFLOW_SLOT_COUNT)) as u32;
+    for probe in 0..OVERFLOW_SLOT_COUNT {
+        let offset = (start + probe) % OVERFLOW_SLOT_COUNT;
+        let candidate = PRIMARY_SLOT_LIMIT + offset;
+        if used_slots.insert(candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::InvalidData(
+        "local tile slots exhausted 24-bit per-space namespace",
+    ))
+}
+
+type SlottedBucket<T> = (u32, Vec<(T, Aabb3)>);
+
+fn bucket_local_items<T>(
+    local_items: Vec<(T, Aabb3)>,
+    cell_size: f64,
+    config: &PartitionConfig,
+    entity_id_of: impl Fn(&T) -> EntityId,
+) -> Result<Vec<SlottedBucket<T>>> {
+    let mut cell_buckets: BTreeMap<(u32, i64, i64), Vec<(T, Aabb3)>> = BTreeMap::new();
+    for (item, aabb) in local_items {
+        let c = aabb.centroid();
+        let gx = quantize_grid_coord(c[0], cell_size);
+        let gy = quantize_grid_coord(c[1], cell_size);
+        let ux = (gx.wrapping_add(512) & 0x3FF) as u32;
+        let uy = (gy.wrapping_add(512) & 0x3FF) as u32;
+        let h20 = xy_to_hilbert_10(ux, uy);
+        cell_buckets
+            .entry((h20, gx, gy))
+            .or_default()
+            .push((item, aabb));
+    }
+
+    let mut used_slots: BTreeSet<u32> = BTreeSet::new();
+    let mut out: Vec<(u32, Vec<(T, Aabb3)>)> = Vec::new();
+    let sub_batch_size = config
+        .target_tile_entities
+        .min(config.max_tile_entities)
+        .max(1);
+
+    for ((h20, gx, gy), bucket_items) in cell_buckets {
+        if bucket_items.len() <= config.max_tile_entities {
+            let slot = allocate_tile_slot(h20, gx, gy, 0, &mut used_slots)?;
+            out.push((slot, bucket_items));
+        } else {
+            // Deterministic sub-bucketing within an overfull grid cell.
+            let mut cell_bounds = bucket_items[0].1;
+            for (_, aabb) in &bucket_items[1..] {
+                cell_bounds = cell_bounds.union(aabb);
+            }
+            let span_x = cell_bounds.max[0] - cell_bounds.min[0];
+            let span_y = cell_bounds.max[1] - cell_bounds.min[1];
+
+            let mut keyed = try_vec_with_capacity::<(u32, EntityId, T, Aabb3)>(bucket_items.len())?;
+            for (item, aabb) in bucket_items {
+                let c = aabb.centroid();
+                let hx = quantize_coord_u16(c[0], cell_bounds.min[0], span_x);
+                let hy = quantize_coord_u16(c[1], cell_bounds.min[1], span_y);
+                let hkey = xy_to_hilbert(u32::from(hx), u32::from(hy));
+                let eid = entity_id_of(&item);
+                keyed.push((hkey, eid, item, aabb));
+            }
+            keyed.sort_unstable_by_key(|&(hkey, eid, _, _)| (hkey, eid));
+
+            let mut iter = keyed.into_iter();
+            let mut sub_idx: u32 = 0;
+            loop {
+                let mut batch: Vec<(T, Aabb3)> = Vec::new();
+                for _ in 0..sub_batch_size {
+                    if let Some((_, _, item, aabb)) = iter.next() {
+                        batch.push((item, aabb));
+                    } else {
+                        break;
+                    }
+                }
+                if batch.is_empty() {
+                    break;
+                }
+                let slot = allocate_tile_slot(h20, gx, gy, sub_idx, &mut used_slots)?;
+                out.push((slot, batch));
+                sub_idx = sub_idx
+                    .checked_add(1)
+                    .ok_or(Error::InvalidData("sub-bucket index overflow"))?;
+            }
+        }
+    }
+
+    // Sort tiles ascending by tile_slot (preserves Hilbert order for PackedRTree leaves).
+    out.sort_unstable_by_key(|(slot, _)| *slot);
+    Ok(out)
 }
 
 fn quantize_coord_u16(value: f64, min: f64, span: f64) -> u16 {
