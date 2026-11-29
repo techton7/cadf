@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Tier 1 Public CI for techton7/cadf.
+# Runs exclusively on GitHub-hosted runners with zero proprietary CAD SDKs and zero self-hosted runners.
+
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-gates:
+    name: Rust Gates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+      - name: Run workspace tests (including header_drift and C99/C++17 ABI harness)
+        run: cargo test --workspace --all-features
+
+      - name: Check no_std compilation
+        run: |
+          cargo check -p cadf --no-default-features
+          cargo check -p cadf-adapter --no-default-features
+
+      - name: Check wasm32-unknown-unknown compilation
+        run: |
+          cargo check -p cadf --target wasm32-unknown-unknown --no-default-features --features lz4
+          cargo check -p cadf-adapter --target wasm32-unknown-unknown --no-default-features
+
+      - name: Verify crate packaging list
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo package -p cadf --list
+
+  perf-bench:
+    name: Performance Benchmark Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run 10k benchmark and validate JSON output
+        shell: bash
+        run: |
+          out="$(cargo run --release -p cadf-ffi --example cadf_bench -- --bench 10000)"
+          printf '%s\n' "${out}"
+          python3 -c 'import json, sys; data = json.loads(sys.stdin.read()); assert data["entity_count"] == 10000' <<< "${out}"
+
+      - name: Run 100k benchmark and validate JSON output
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          out="$(cargo run --release -p cadf-ffi --example cadf_bench -- --bench 100000)"
+          printf '%s\n' "${out}"
+          python3 -c 'import json, sys; data = json.loads(sys.stdin.read()); assert data["entity_count"] == 100000' <<< "${out}"
+
+  packaging-lint:
+    name: Packaging & Script Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate XML templates and WiX manifests
+        run: |
+          python3 -c '
+          import xml.etree.ElementTree as ET
+          for path in [
+              "adapters/arx/packaging/PackageContents.xml.in",
+              "adapters/arx/packaging/macos/launcher/Info.plist.in",
+              "adapters/arx/packaging/windows/CADFAdapter.wxs",
+          ]:
+              ET.parse(path)
+              print(f"XML OK: {path}")
+          '
+
+      - name: Validate shell script syntax
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' script; do
+            bash -n "${script}"
+            echo "BASH OK: ${script}"
+          done < <(find adapters -type f -name '*.sh' -print0)
+
+      - name: Validate Python helper scripts
+        run: |
+          python3 -m py_compile adapters/arx/scripts/run_4host_regression.py

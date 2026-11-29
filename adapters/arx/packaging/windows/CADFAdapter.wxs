@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- WiX v4 installer manifest for CADF Official Adapter (Windows x64). -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="CADF Official Adapter"
+    Manufacturer="Techton7"
+    Version="$(var.CadfVersion)"
+    UpgradeCode="C4E19A72-8B35-4D1F-A6C2-1F9E4B8D2A73"
+    Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of CADF Official Adapter is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="AutodeskDir" Name="Autodesk">
+        <Directory Id="ApplicationPluginsDir" Name="ApplicationPlugins">
+          <Directory Id="CadfBundleDir" Name="CADF.bundle">
+            <Directory Id="CadfBundleContentsDir" Name="Contents" />
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="Techton7Dir" Name="Techton7">
+        <Directory Id="LauncherDir" Name="CADF Adapter" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="CadfBundleComponents" Directory="CadfBundleDir">
+      <Component Id="PackageContentsXml" Guid="1F2A8C41-7C02-4B3D-9E71-3A61E9B4C101">
+        <File Id="PackageContentsXmlFile" Source="$(var.StageDir)\CADF.bundle\PackageContents.xml" KeyPath="yes" />
+      </Component>
+      <Files Directory="CadfBundleContentsDir" Include="$(var.StageDir)\CADF.bundle\Contents\**" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="CadfLauncherComponents" Directory="LauncherDir">
+      <Component Id="CadfLauncherExe" Guid="9B4E2D13-5F8A-4D2E-B120-6C9F3A8E7D22">
+        <File Id="CadfLauncherExeFile" Source="$(var.StageDir)\cadf_launcher.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Non-clobbering HKCU .cadf OpenWithProgids registration (P3-D3).
+         NEVER modifies HKCU\Software\Classes\.cadf\(Default). -->
+    <ComponentGroup Id="CadfFileAssociationComponents" Directory="LauncherDir">
+      <Component Id="CadfOpenWithProgids" Guid="4E7B1C92-2A63-4F08-8D41-7E2C5B9A1F33">
+        <RegistryKey Root="HKCU" Key="Software\Classes\.cadf\OpenWithProgids">
+          <RegistryValue Name="CADF.AutoCAD.1" Type="string" Value="" />
+          <RegistryValue Name="CADF.BricsCAD.1" Type="string" Value="" />
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\CADF.AutoCAD.1">
+          <RegistryValue Type="string" Value="CADF Document (AutoCAD)" KeyPath="yes" />
+          <RegistryKey Key="shell\open\command">
+            <RegistryValue Type="string" Value="&quot;[LauncherDir]cadf_launcher.exe&quot; --host autocad &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\CADF.BricsCAD.1">
+          <RegistryValue Type="string" Value="CADF Document (BricsCAD)" />
+          <RegistryKey Key="shell\open\command">
+            <RegistryValue Type="string" Value="&quot;[LauncherDir]cadf_launcher.exe&quot; --host bricscad &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <!-- Per-user BricsCAD V24/V25 DemandLoad registry entries (mirrors register_bricscad_demandload.ps1). -->
+    <ComponentGroup Id="BricsCadDemandLoadComponents" Directory="CadfBundleDir">
+      <Component Id="BricsCadV24DemandLoad" Guid="7D3A5E19-8C44-4A1E-9B62-2F4D8C1E9A44">
+        <RegistryKey Root="HKCU" Key="Software\Bricsys\BricsCAD\V24x64\en_US\Applications\CADFAdapter">
+          <RegistryValue Name="LOADCTRLS" Type="integer" Value="2" KeyPath="yes" />
+          <RegistryValue Name="LOADER" Type="string" Value="[CadfBundleContentsDir]Win64\BricsCAD24\cadf_adapter.brx" />
+          <RegistryValue Name="DESCRIPTION" Type="string" Value="CADF Official Adapter" />
+        </RegistryKey>
+      </Component>
+      <Component Id="BricsCadV25DemandLoad" Guid="8E4B6F20-9D55-4B2F-AC73-3E5E9D2F0B55">
+        <RegistryKey Root="HKCU" Key="Software\Bricsys\BricsCAD\V25x64\en_US\Applications\CADFAdapter">
+          <RegistryValue Name="LOADCTRLS" Type="integer" Value="2" KeyPath="yes" />
+          <RegistryValue Name="LOADER" Type="string" Value="[CadfBundleContentsDir]Win64\BricsCAD25\cadf_adapter.brx" />
+          <RegistryValue Name="DESCRIPTION" Type="string" Value="CADF Official Adapter" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="CADF Official Adapter" Level="1">
+      <ComponentGroupRef Id="CadfBundleComponents" />
+      <ComponentGroupRef Id="CadfLauncherComponents" />
+      <ComponentGroupRef Id="CadfFileAssociationComponents" />
+      <ComponentGroupRef Id="BricsCadDemandLoadComponents" />
+    </Feature>
+  </Package>
+</Wix>

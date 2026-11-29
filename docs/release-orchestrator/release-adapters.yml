@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Tier 2 Private Release Orchestrator Reference Workflow (for techton7/cadf-release).
+# Runs ONLY on private self-hosted runners with machine-local proprietary CAD SDKs.
+# Never trigger this workflow on untrusted public pull requests.
+
+name: Release Official CADF Adapters
+
+on:
+  workflow_dispatch:
+    inputs:
+      cadf_tag:
+        description: "Git tag or commit SHA in techton7/cadf to build (e.g. v0.1.1)"
+        required: true
+        type: string
+      mode:
+        description: "Packaging and signing mode"
+        required: true
+        default: "unsigned-preview"
+        type: choice
+        options:
+          - release
+          - unsigned-preview
+      upload_release:
+        description: "Upload signed/preview artifacts to techton7/cadf GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    name: Build & Package macOS Adapters
+    runs-on: [self-hosted, macOS, ARM64]
+    steps:
+      - name: Checkout techton7/cadf at requested tag
+        uses: actions/checkout@v4
+        with:
+          repository: techton7/cadf
+          ref: ${{ inputs.cadf_tag }}
+          path: cadf
+
+      - name: Build macOS AutoCAD 2024/2025 (.bundle) and BricsCAD V24 (.mrx)
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cadf-cargo-target
+        run: |
+          set -euo pipefail
+          # Machine-local runner environment provides SDK paths:
+          #   ARX_MAC_24_SDK_DIR, AUTOCAD_MAC_24_FRAMEWORKS (optional if building 2024)
+          #   ARX_MAC_25_SDK_DIR, AUTOCAD_MAC_25_FRAMEWORKS
+          #   BRX_MAC_24_SDK_DIR, BRICSCAD_MAC_24_APP
+          if [[ -n "${ARX_MAC_24_SDK_DIR:-}" && -d "${ARX_MAC_24_SDK_DIR}" ]]; then
+            CADF_ADAPTER_BUILD_DIR="${{ runner.temp }}/build-arx-24" \
+            ARX_SDK_DIR="${ARX_MAC_24_SDK_DIR}" \
+            AUTOCAD_FRAMEWORKS="${AUTOCAD_MAC_24_FRAMEWORKS}" \
+              ./cadf/adapters/arx/scripts/build_macos.sh arx
+          fi
+
+          CADF_ADAPTER_BUILD_DIR="${{ runner.temp }}/build-arx-25" \
+          ARX_SDK_DIR="${ARX_MAC_25_SDK_DIR}" \
+          AUTOCAD_FRAMEWORKS="${AUTOCAD_MAC_25_FRAMEWORKS}" \
+            ./cadf/adapters/arx/scripts/build_macos.sh arx
+
+          CADF_ADAPTER_BUILD_DIR="${{ runner.temp }}/build-brx-24" \
+          BRX_SDK_DIR="${BRX_MAC_24_SDK_DIR}" \
+          BRICSCAD_APP="${BRICSCAD_MAC_24_APP}" \
+          BRX_MACOS_LIB_NAME="brx24" \
+            ./cadf/adapters/arx/scripts/build_macos.sh brx
+
+      - name: Package & Sign macOS Artifacts
+        shell: bash
+        env:
+          CADF_MAC_ARX_24_BUNDLE: ${{ runner.temp }}/build-arx-24/arx/cadf_adapter.bundle
+          CADF_MAC_ARX_25_BUNDLE: ${{ runner.temp }}/build-arx-25/arx/cadf_adapter.bundle
+          CADF_MAC_BRX_24_MRX: ${{ runner.temp }}/build-brx-24/brx/cadf_adapter.mrx
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_INSTALLER_IDENTITY: ${{ secrets.MACOS_INSTALLER_IDENTITY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.cadf_tag }}"
+          VERSION="${VERSION#v}"
+          NOTARY_KEY_FILE=""
+          if [[ -n "${NOTARY_KEY_P8:-}" ]]; then
+            NOTARY_KEY_FILE="${{ runner.temp }}/notary_key.p8"
+            printf '%s\n' "${NOTARY_KEY_P8}" > "${NOTARY_KEY_FILE}"
+            chmod 600 "${NOTARY_KEY_FILE}"
+            export NOTARY_KEY_P8_PATH="${NOTARY_KEY_FILE}"
+          fi
+          trap 'rm -f "${NOTARY_KEY_FILE:-}"' EXIT
+
+          ./cadf/adapters/arx/packaging/macos/package_macos.sh \
+            --version "${VERSION}" \
+            --mode "${{ inputs.mode }}" \
+            --out-dir "${{ runner.temp }}/dist-macos"
+
+          (cd "${{ runner.temp }}/dist-macos" && shasum -a 256 -c SHA256SUMS.txt)
+
+      - name: Upload macOS build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cadf-adapters-macos
+          path: ${{ runner.temp }}/dist-macos/*
+
+  build-windows:
+    name: Build & Package Windows Adapters
+    runs-on: [self-hosted, windows, x64]
+    steps:
+      - name: Checkout techton7/cadf at requested tag
+        uses: actions/checkout@v4
+        with:
+          repository: techton7/cadf
+          ref: ${{ inputs.cadf_tag }}
+          path: cadf
+
+      - name: Build Windows AutoCAD (2024/2025/2027) and BricsCAD (V24/V25)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $CargoTarget = Join-Path $env:RUNNER_TEMP "cadf-cargo-target"
+
+          if ($env:ARX_WIN_24_SDK_DIR -and (Test-Path $env:ARX_WIN_24_SDK_DIR)) {
+            & .\cadf\adapters\arx\scripts\build_windows.ps1 `
+              -Target arx -ArxSdkDir $env:ARX_WIN_24_SDK_DIR -ArxWinVer 24 `
+              -BuildRoot (Join-Path $env:RUNNER_TEMP "build-arx-24") -CargoTargetDir $CargoTarget
+          }
+          if ($env:ARX_WIN_25_SDK_DIR -and (Test-Path $env:ARX_WIN_25_SDK_DIR)) {
+            & .\cadf\adapters\arx\scripts\build_windows.ps1 `
+              -Target arx -ArxSdkDir $env:ARX_WIN_25_SDK_DIR -ArxWinVer 25 `
+              -BuildRoot (Join-Path $env:RUNNER_TEMP "build-arx-25") -CargoTargetDir $CargoTarget
+          }
+          if ($env:ARX_WIN_27_SDK_DIR -and (Test-Path $env:ARX_WIN_27_SDK_DIR)) {
+            & .\cadf\adapters\arx\scripts\build_windows.ps1 `
+              -Target arx -ArxSdkDir $env:ARX_WIN_27_SDK_DIR -ArxWinVer 26 `
+              -BuildRoot (Join-Path $env:RUNNER_TEMP "build-arx-27") -CargoTargetDir $CargoTarget
+          }
+          if ($env:BRX_WIN_24_SDK_DIR -and (Test-Path $env:BRX_WIN_24_SDK_DIR)) {
+            & .\cadf\adapters\arx\scripts\build_windows.ps1 `
+              -Target brx -BrxSdkDir $env:BRX_WIN_24_SDK_DIR -BrxWinLibName brx24 `
+              -BuildRoot (Join-Path $env:RUNNER_TEMP "build-brx-24") -CargoTargetDir $CargoTarget
+          }
+          if ($env:BRX_WIN_25_SDK_DIR -and (Test-Path $env:BRX_WIN_25_SDK_DIR)) {
+            & .\cadf\adapters\arx\scripts\build_windows.ps1 `
+              -Target brx -BrxSdkDir $env:BRX_WIN_25_SDK_DIR -BrxWinLibName brx25 `
+              -BuildRoot (Join-Path $env:RUNNER_TEMP "build-brx-25") -CargoTargetDir $CargoTarget
+          }
+
+      - name: Package & Sign Windows Artifacts
+        shell: pwsh
+        env:
+          CADF_WIN_ARX_24_ARX: ${{ runner.temp }}\build-arx-24\arx\Release\cadf_adapter.arx
+          CADF_WIN_ARX_25_ARX: ${{ runner.temp }}\build-arx-25\arx\Release\cadf_adapter.arx
+          CADF_WIN_ARX_27_ARX: ${{ runner.temp }}\build-arx-27\arx\Release\cadf_adapter.arx
+          CADF_WIN_BRX_24_BRX: ${{ runner.temp }}\build-brx-24\brx\Release\cadf_adapter.brx
+          CADF_WIN_BRX_25_BRX: ${{ runner.temp }}\build-brx-25\brx\Release\cadf_adapter.brx
+          WIN_SIGN_CERT_PFX: ${{ secrets.WIN_SIGN_CERT_PFX }}
+          WIN_SIGN_CERT_PASSWORD: ${{ secrets.WIN_SIGN_CERT_PASSWORD }}
+          WIN_SIGN_CERT_SHA1: ${{ secrets.WIN_SIGN_CERT_SHA1 }}
+          WIN_SIGN_TIMESTAMP_URL: ${{ secrets.WIN_SIGN_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Version = "${{ inputs.cadf_tag }}".TrimStart("v")
+          $DistDir = Join-Path $env:RUNNER_TEMP "dist-windows"
+
+          & .\cadf\adapters\arx\packaging\windows\package_windows.ps1 `
+            -Version $Version `
+            -Mode "${{ inputs.mode }}" `
+            -OutDir $DistDir
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cadf-adapters-windows
+          path: ${{ runner.temp }}\dist-windows\*
+
+  publish-release:
+    name: Publish to techton7/cadf Release
+    needs: [build-macos, build-windows]
+    if: ${{ inputs.upload_release == true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: cadf-adapters-macos
+          path: dist/macos
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: cadf-adapters-windows
+          path: dist/windows
+
+      - name: Merge and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p dist/combined
+          cp dist/macos/*.pkg dist/macos/*.zip dist/combined/ 2>/dev/null || true
+          cp dist/windows/*.msi dist/windows/*.zip dist/combined/ 2>/dev/null || true
+          (cd dist/combined && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload assets to techton7/cadf GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_UPLOAD_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "${{ inputs.cadf_tag }}" dist/combined/* --repo techton7/cadf --clobber

@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<ApplicationPackage
+  SchemaVersion="1.0"
+  AutodeskProduct="AutoCAD"
+  ProductType="Application"
+  Name="CADF Official Adapter"
+  AppVersion="@CADF_VERSION@"
+  Description="Official CADF open CAD file format adapter for AutoCAD and BricsCAD"
+  Author="CADF Project"
+  ProductCode="{8D5B62A1-4F2C-4E91-9A0E-7C1D8E3A5B21}"
+  UpgradeCode="{C4E19A72-8B35-4D1F-A6C2-1F9E4B8D2A73}">
+  <CompanyDetails
+    Name="Techton7"
+    Url="https://github.com/techton7/cadf"
+    Email="gocoder7@gmail.com" />
+
+  <Components Description="macOS AutoCAD 2024 (R24.3) CADF Adapter">
+    <RuntimeRequirements
+      OS="MacOS"
+      Platform="AutoCAD*"
+      SeriesMin="R24.3"
+      SeriesMax="R24.3" />
+    <ComponentEntry
+      AppName="CADFAdapter"
+      Version="@CADF_VERSION@"
+      ModuleName="./Contents/MacOS/AutoCAD2024/cadf_adapter.bundle"
+      AppDescription="CADF Official Adapter for AutoCAD 2024 (macOS)"
+      LoadOnAutoCADStartup="True">
+      <Commands GroupName="CADF_ADAPTER">
+        <Command Local="CADFOPEN" Global="CADFOPEN" />
+        <Command Local="CADFSAVE" Global="CADFSAVE" />
+        <Command Local="CADFSAVEAS" Global="CADFSAVEAS" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+
+  <Components Description="macOS AutoCAD 2025 (R25.0) CADF Adapter">
+    <RuntimeRequirements
+      OS="MacOS"
+      Platform="AutoCAD*"
+      SeriesMin="R25.0"
+      SeriesMax="R25.0" />
+    <ComponentEntry
+      AppName="CADFAdapter"
+      Version="@CADF_VERSION@"
+      ModuleName="./Contents/MacOS/AutoCAD2025/cadf_adapter.bundle"
+      AppDescription="CADF Official Adapter for AutoCAD 2025 (macOS)"
+      LoadOnAutoCADStartup="True">
+      <Commands GroupName="CADF_ADAPTER">
+        <Command Local="CADFOPEN" Global="CADFOPEN" />
+        <Command Local="CADFSAVE" Global="CADFSAVE" />
+        <Command Local="CADFSAVEAS" Global="CADFSAVEAS" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+
+  <Components Description="Windows AutoCAD 2024 (R24.3) CADF Adapter">
+    <RuntimeRequirements
+      OS="Win64"
+      Platform="AutoCAD*"
+      SeriesMin="R24.3"
+      SeriesMax="R24.3" />
+    <ComponentEntry
+      AppName="CADFAdapter"
+      Version="@CADF_VERSION@"
+      ModuleName="./Contents/Win64/AutoCAD2024/cadf_adapter.arx"
+      AppDescription="CADF Official Adapter for AutoCAD 2024 (Win64)"
+      LoadOnAutoCADStartup="True">
+      <Commands GroupName="CADF_ADAPTER">
+        <Command Local="CADFOPEN" Global="CADFOPEN" />
+        <Command Local="CADFSAVE" Global="CADFSAVE" />
+        <Command Local="CADFSAVEAS" Global="CADFSAVEAS" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+
+  <Components Description="Windows AutoCAD 2025-2026 (R25.0-R25.1) CADF Adapter">
+    <RuntimeRequirements
+      OS="Win64"
+      Platform="AutoCAD*"
+      SeriesMin="R25.0"
+      SeriesMax="R25.1" />
+    <ComponentEntry
+      AppName="CADFAdapter"
+      Version="@CADF_VERSION@"
+      ModuleName="./Contents/Win64/AutoCAD2025/cadf_adapter.arx"
+      AppDescription="CADF Official Adapter for AutoCAD 2025/2026 (Win64)"
+      LoadOnAutoCADStartup="True">
+      <Commands GroupName="CADF_ADAPTER">
+        <Command Local="CADFOPEN" Global="CADFOPEN" />
+        <Command Local="CADFSAVE" Global="CADFSAVE" />
+        <Command Local="CADFSAVEAS" Global="CADFSAVEAS" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+
+  <Components Description="Windows AutoCAD 2027 (R26.0) CADF Adapter">
+    <RuntimeRequirements
+      OS="Win64"
+      Platform="AutoCAD*"
+      SeriesMin="R26.0"
+      SeriesMax="R26.0" />
+    <ComponentEntry
+      AppName="CADFAdapter"
+      Version="@CADF_VERSION@"
+      ModuleName="./Contents/Win64/AutoCAD2027/cadf_adapter.arx"
+      AppDescription="CADF Official Adapter for AutoCAD 2027 (Win64)"
+      LoadOnAutoCADStartup="True">
+      <Commands GroupName="CADF_ADAPTER">
+        <Command Local="CADFOPEN" Global="CADFOPEN" />
+        <Command Local="CADFSAVE" Global="CADFSAVE" />
+        <Command Local="CADFSAVEAS" Global="CADFSAVEAS" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+
+  <Components Description="Windows BricsCAD V26+ CADF Adapter (Forward-Compatible)">
+    <RuntimeRequirements
+      OS="Win64"
+      Platform="BricsCAD*"
+      SeriesMin="V26" />
+    <ComponentEntry
+      AppName="CADFAdapter"
+      Version="@CADF_VERSION@"
+      ModuleName="./Contents/Win64/BricsCAD26/cadf_adapter.brx"
+      AppDescription="CADF Official Adapter for BricsCAD V26+ (Win64)"
+      LoadOnAutoCADStartup="True">
+      <Commands GroupName="CADF_ADAPTER">
+        <Command Local="CADFOPEN" Global="CADFOPEN" />
+        <Command Local="CADFSAVE" Global="CADFSAVE" />
+        <Command Local="CADFSAVEAS" Global="CADFSAVEAS" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+
+  <Components Description="macOS BricsCAD V26+ CADF Adapter (Forward-Compatible)">
+    <RuntimeRequirements
+      OS="MacOS"
+      Platform="BricsCAD*"
+      SeriesMin="V26" />
+    <ComponentEntry
+      AppName="CADFAdapter"
+      Version="@CADF_VERSION@"
+      ModuleName="./Contents/MacOS/BricsCAD26/cadf_adapter.mrx"
+      AppDescription="CADF Official Adapter for BricsCAD V26+ (macOS)"
+      LoadOnAutoCADStartup="True">
+      <Commands GroupName="CADF_ADAPTER">
+        <Command Local="CADFOPEN" Global="CADFOPEN" />
+        <Command Local="CADFSAVE" Global="CADFSAVE" />
+        <Command Local="CADFSAVEAS" Global="CADFSAVEAS" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+</ApplicationPackage>
