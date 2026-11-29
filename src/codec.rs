@@ -7,7 +7,7 @@
 //!   - `split_width == 1` is plain LZ4 with no byte transposition.
 //!   - `split_width == 8` applies a bijective 8-lane transpose over little-endian `f64`/`u64`
 //!     columns, preserving IEEE-754 bit patterns (`-0.0`, `+0.0`, subnormals, exact payloads).
-//! - `CodecId::Pcodec (2)` (`codec-pco` feature): 1-byte [`PcoDtype`] mode tag followed by
+//! - `CodecId::Pcodec (2)` (`codec-pco` feature): 1-byte `PcoDtype` mode tag followed by
 //!   typed standalone `pco` streams or a bijective `0x10` (`SpatialTileSoA`) columnar payload.
 //! - `CodecId::Zstd (3)` (`codec-zstd` or `codec-zstd-native` feature): raw RFC 8878 Zstd frame
 //!   bytes (zero extra wrapper header), interoperable between native `libzstd` and pure-Rust `ruzstd`.

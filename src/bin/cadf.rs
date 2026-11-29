@@ -7,7 +7,8 @@ use std::env;
 use std::process::ExitCode;
 
 use cadf::{
-    diff_containers, doctor_container, inspect_container, verify_container, FileSource, Limits,
+    diff_containers, diff_sources_semantic, doctor_container, inspect_container, verify_container,
+    FileSource, Limits, SemanticDiffOptions,
 };
 
 fn print_usage() {
@@ -15,7 +16,9 @@ fn print_usage() {
     eprintln!("  cadf verify <file.cadf>");
     eprintln!("  cadf doctor <file.cadf>");
     eprintln!("  cadf inspect <file.cadf>");
-    eprintln!("  cadf diff <a.cadf> <b.cadf>");
+    eprintln!(
+        "  cadf diff [--semantic] [--tol <eps>] [--ignore-unreferenced-tables] <a.cadf> <b.cadf>"
+    );
 }
 
 fn main() -> ExitCode {
@@ -114,14 +117,77 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
     }
 }
 
+fn parse_tol(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid --tol value '{raw}': expected finite non-negative float"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!(
+            "invalid --tol value '{raw}': must be finite and >= 0"
+        ));
+    }
+    Ok(val)
+}
+
 fn cmd_diff(args: &[String]) -> ExitCode {
-    if args.len() != 4 {
+    let mut semantic = false;
+    let mut tol_opt: Option<f64> = None;
+    let mut ignore_unreferenced_tables = false;
+    let mut files: Vec<&str> = Vec::new();
+
+    let mut idx = 2;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--semantic" {
+            semantic = true;
+        } else if arg == "--ignore-unreferenced-tables" {
+            ignore_unreferenced_tables = true;
+        } else if arg == "--tol" {
+            idx += 1;
+            let Some(raw) = args.get(idx).map(String::as_str) else {
+                eprintln!("error: --tol requires a floating-point value");
+                print_usage();
+                return ExitCode::from(2);
+            };
+            match parse_tol(raw) {
+                Ok(v) => tol_opt = Some(v),
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if let Some(raw) = arg.strip_prefix("--tol=") {
+            match parse_tol(raw) {
+                Ok(v) => tol_opt = Some(v),
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown option '{arg}' for `cadf diff`");
+            print_usage();
+            return ExitCode::from(2);
+        } else {
+            files.push(arg);
+        }
+        idx += 1;
+    }
+
+    if !semantic && (tol_opt.is_some() || ignore_unreferenced_tables) {
+        eprintln!("error: --tol and --ignore-unreferenced-tables require --semantic");
+        print_usage();
+        return ExitCode::from(2);
+    }
+
+    if files.len() != 2 {
         eprintln!("error: `cadf diff` expects exactly 2 file arguments");
         print_usage();
         return ExitCode::from(2);
     }
-    let path_a = &args[2];
-    let path_b = &args[3];
+
+    let path_a = files[0];
+    let path_b = files[1];
     let src_a = match FileSource::open(path_a) {
         Ok(src) => src,
         Err(err) => {
@@ -136,18 +202,43 @@ fn cmd_diff(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match diff_containers(&src_a, &src_b, Limits::default()) {
-        Ok(report) => {
-            print!("{}", report.format_text());
-            if report.identical {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
+
+    if semantic {
+        let mut options = SemanticDiffOptions {
+            ignore_unreferenced_tables,
+            ..SemanticDiffOptions::default()
+        };
+        if let Some(tol) = tol_opt {
+            options.tol = tol;
+        }
+        match diff_sources_semantic(&src_a, &src_b, &Limits::default(), &options) {
+            Ok(report) => {
+                print!("{}", report.format_text());
+                if report.is_empty() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(err) => {
+                eprintln!("error: semantic diff failed: {err}");
+                ExitCode::from(2)
             }
         }
-        Err(err) => {
-            eprintln!("error: diff failed: {err}");
-            ExitCode::from(2)
+    } else {
+        match diff_containers(&src_a, &src_b, Limits::default()) {
+            Ok(report) => {
+                print!("{}", report.format_text());
+                if report.identical {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(err) => {
+                eprintln!("error: diff failed: {err}");
+                ExitCode::from(2)
+            }
         }
     }
 }

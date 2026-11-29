@@ -29,6 +29,10 @@ use crate::limits::{
     WorkBudget,
 };
 use crate::schema::{Aabb3, Entity, EntityGeometry, EntityId, EntityKind};
+pub use crate::semantic_diff::{
+    diff_containers_semantic, diff_documents_semantic, diff_sources_semantic, SemanticDiffEntry,
+    SemanticDiffOptions, SemanticDiffReport,
+};
 use crate::spatial::{
     partition_space_with_custom_entities_with_context, LayerSummary, PackedRTree, PartitionConfig,
     SpatialTier, SpatialTile, SpatialTileHeader, MAX_LOCAL_TILE_SLOTS,
@@ -2047,7 +2051,7 @@ pub(crate) fn compute_dead_bytes(
 }
 
 /// Opens a container for inspection/diffing without rejecting unknown `extensions_required`.
-fn open_document_for_inspection<S: ChunkSource>(
+pub(crate) fn open_document_for_inspection<S: ChunkSource>(
     source: &S,
     limits: Limits,
 ) -> Result<(SuperblockSlot, ActiveSlot, Toc, Document)> {

@@ -10,7 +10,11 @@ homepage = "https://github.com/techton7/cadf"
 readme = "README.md"
 keywords = ["cad", "cadf", "file-format", "geometry", "drafting"]
 categories = ["encoding", "graphics", "data-structures"]
-exclude = ["/.ah"]
+exclude = ["/.ah", "/crates", "/adapters"]
+
+[workspace]
+resolver = "2"
+members = [".", "crates/cadf-adapter", "crates/cadf-ffi"]
 
 [features]
 default = ["std", "lz4"]

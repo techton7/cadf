@@ -75,6 +75,7 @@ pub mod limits;
 #[cfg(feature = "std")]
 pub mod safe_write;
 pub mod schema;
+pub(crate) mod semantic_diff;
 pub mod spatial;
 pub mod tables;
 pub mod writer;
@@ -105,10 +106,12 @@ pub use container::{
     COMMIT_FOOTER_VERSION, SUPERBLOCK_SLOT_LEN, SUPERBLOCK_TOTAL_LEN, TOC_MAGIC, TOC_VERSION,
 };
 pub use document::{
-    diff_containers, doctor_container, inspect_container, local_tile_chunk_id,
-    oversized_tile_chunk_id, spatial_index_chunk_id, verify_container, ActiveSlot, ChunkProvenance,
-    DiffReport, DoctorReport, Document, IssueSeverity, SlotHealth, VerifyIssue, VerifyReport,
-    CHUNK_ID_EXTENSIONS, CHUNK_ID_METADATA, CHUNK_ID_STRINGS, CHUNK_ID_TABLES,
+    diff_containers, diff_containers_semantic, diff_documents_semantic, diff_sources_semantic,
+    doctor_container, inspect_container, local_tile_chunk_id, oversized_tile_chunk_id,
+    spatial_index_chunk_id, verify_container, ActiveSlot, ChunkProvenance, DiffReport,
+    DoctorReport, Document, IssueSeverity, SemanticDiffEntry, SemanticDiffOptions,
+    SemanticDiffReport, SlotHealth, VerifyIssue, VerifyReport, CHUNK_ID_EXTENSIONS,
+    CHUNK_ID_METADATA, CHUNK_ID_STRINGS, CHUNK_ID_TABLES,
 };
 pub use error::{Error, Result};
 pub use extensions::{

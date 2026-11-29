@@ -1,0 +1,17 @@
+[package]
+name = "cadf-ffi"
+version = "0.1.1"
+edition = "2021"
+authors = ["GoCoder <gocoder7@gmail.com>"]
+license = "MIT OR Apache-2.0"
+description = "Batch C-ABI static/dynamic FFI layer for CADF host adapters."
+repository = "https://github.com/techton7/cadf"
+homepage = "https://github.com/techton7/cadf"
+
+[lib]
+name = "cadf_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+cadf = { path = "../.." }
+cadf-adapter = { path = "../cadf-adapter" }
