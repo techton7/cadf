@@ -317,12 +317,44 @@ pub(crate) fn save_document_impl(
     }
 
     let (active_sb, active_is_b) = select_active_slot_with_side(&header_buf)?;
-    let cloned_for_reader = file.try_clone()?;
-    let prev_reader = ContainerReader::open(
+    let cloned_for_reader = match file.try_clone() {
+        Ok(cloned) => cloned,
+        Err(err) if is_sharing_violation(&err) => {
+            drop(file);
+            return compact_existing_file(
+                doc,
+                target,
+                codec,
+                options,
+                &built,
+                &chunk_hashes,
+                &supported_extensions,
+                AppendCommitMode::FallbackSharingViolation,
+            );
+        }
+        Err(err) => return Err(Error::Io(err)),
+    };
+    let prev_reader = match ContainerReader::open(
         FileSource::from_file(cloned_for_reader),
         options.limits,
         &supported_extensions,
-    )?;
+    ) {
+        Ok(reader) => reader,
+        Err(Error::Io(err)) if is_sharing_violation(&err) => {
+            drop(file);
+            return compact_existing_file(
+                doc,
+                target,
+                codec,
+                options,
+                &built,
+                &chunk_hashes,
+                &supported_extensions,
+                AppendCommitMode::FallbackSharingViolation,
+            );
+        }
+        Err(err) => return Err(err),
+    };
 
     // Sort built chunks canonically by chunk_id ascending.
     let mut order = try_vec_with_capacity::<usize>(built.chunks.len())?;
@@ -332,13 +364,6 @@ pub(crate) fn save_document_impl(
     order.sort_unstable_by_key(|&idx| built.chunks.get(idx).map_or(u64::MAX, |c| c.chunk_id));
 
     struct DirtyEncodedChunk {
-        chunk_id: u64,
-        kind: crate::container::ChunkKind,
-        flags: crate::container::ChunkFlags,
-        codec_id: CodecId,
-        uncompressed_len: u64,
-        checksum: u64,
-        dependencies: Vec<u64>,
         compressed: Vec<u8>,
         offset: u64,
     }
@@ -407,17 +432,7 @@ pub(crate) fn save_document_impl(
             dependencies: chunk.dependencies.clone(),
         });
 
-        dirty_chunks.push(DirtyEncodedChunk {
-            chunk_id: chunk.chunk_id,
-            kind: chunk.kind,
-            flags: chunk.flags,
-            codec_id: codec,
-            uncompressed_len: chunk.data.len() as u64,
-            checksum,
-            dependencies: chunk.dependencies.clone(),
-            compressed,
-            offset,
-        });
+        dirty_chunks.push(DirtyEncodedChunk { compressed, offset });
     }
 
     // Drop prev_reader before checking compaction or mutating the file.
@@ -513,15 +528,6 @@ pub(crate) fn save_document_impl(
             }
             file.write_all(&dirty.compressed)?;
             write_pos = write_pos.saturating_add(dirty.compressed.len() as u64);
-            let _ = (
-                dirty.chunk_id,
-                dirty.kind,
-                dirty.flags,
-                dirty.codec_id,
-                dirty.uncompressed_len,
-                dirty.checksum,
-                &dirty.dependencies,
-            );
         }
 
         let toc_pad_len = toc_offset.saturating_sub(write_pos) as usize;
