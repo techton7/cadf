@@ -717,6 +717,236 @@ fn o1_required_extension_gating_and_dos_toctou_limits() {
     ));
 }
 
+#[test]
+fn load_combined_tile_isolates_custom_entity_ownership_and_entity_count() {
+    let mut doc = Document::new();
+    init_base_tables(&mut doc);
+
+    let mut ids = IdGenerator::new(2026);
+    doc.extensions.extensions_used.push(ExtensionDecl {
+        id: 1,
+        name: "cadf.ext.bim".to_string(),
+        version_major: 1,
+        version_minor: 0,
+    });
+
+    // Cell (0, 0): 1 core entity + 1 local CustomEntityEnvelope.
+    doc.spaces.entry(SpaceId(0)).or_default().push(Entity {
+        common: CommonProps::new(ids.next_id(), 10, LayerId(0)),
+        geometry: EntityGeometry::Line {
+            start: [10.0, 10.0, 0.0],
+            end: [20.0, 20.0, 0.0],
+        },
+    });
+    let local_custom_id = ids.next_id();
+    doc.extensions.custom_entities.push(CustomEntityEnvelope {
+        entity_id: local_custom_id,
+        extension_id: 1,
+        space_id: SpaceId(0),
+        layer_id: LayerId(0),
+        draw_order: 15,
+        aabb: Aabb3::new([12.0, 12.0, 0.0], [18.0, 18.0, 1.0]).expect("aabb"),
+        envelope_transform: IDENTITY_TRANSFORM,
+        transform_policy: TransformPolicy::Affine3D,
+        proxy_geometry_ref: None,
+        flags: 0,
+        refs: Vec::new(),
+        payload_bytes: b"LOCAL_CUSTOM".to_vec(),
+    });
+
+    // Cell (2, 2): custom-only Tier 1 tile (0 core entities, 1 CustomEntityEnvelope).
+    let custom_only_id = ids.next_id();
+    doc.extensions.custom_entities.push(CustomEntityEnvelope {
+        entity_id: custom_only_id,
+        extension_id: 1,
+        space_id: SpaceId(0),
+        layer_id: LayerId(0),
+        draw_order: 20,
+        aabb: Aabb3::new([210.0, 210.0, 0.0], [220.0, 220.0, 1.0]).expect("aabb"),
+        envelope_transform: IDENTITY_TRANSFORM,
+        transform_policy: TransformPolicy::Affine3D,
+        proxy_geometry_ref: None,
+        flags: 0,
+        refs: Vec::new(),
+        payload_bytes: b"CUSTOM_ONLY_TILE".to_vec(),
+    });
+
+    // Tier 0 oversized CustomEntityEnvelope overlapping BOTH cell (0, 0) and cell (2, 2).
+    let oversized_custom_id = ids.next_id();
+    doc.extensions.custom_entities.push(CustomEntityEnvelope {
+        entity_id: oversized_custom_id,
+        extension_id: 1,
+        space_id: SpaceId(0),
+        layer_id: LayerId(0),
+        draw_order: 5,
+        aabb: Aabb3::new([-5000.0, -5000.0, 0.0], [5000.0, 5000.0, 1.0]).expect("aabb"),
+        envelope_transform: IDENTITY_TRANSFORM,
+        transform_policy: TransformPolicy::Affine3D,
+        proxy_geometry_ref: None,
+        flags: 0,
+        refs: Vec::new(),
+        payload_bytes: b"OVERSIZED_CUSTOM".to_vec(),
+    });
+
+    let cfg = PartitionConfig {
+        target_tile_entities: 4,
+        oversized_diagonal_multiplier: 2.0,
+        explicit_tile_extent: Some(100.0),
+        stable_cell_size: Some(100.0),
+        max_tile_entities: 8,
+    };
+    let (bytes, _) = doc
+        .encode_to_vec_with_config(
+            DEFAULT_TEST_CODEC,
+            &SnapshotWriteOptions::default(),
+            &cfg,
+            ReconcileOptions::default(),
+        )
+        .expect("encode");
+
+    let mut reader =
+        IndexedReader::open_indexed(CountingRangeSource::new(bytes), Limits::default(), &[])
+            .expect("open_indexed");
+
+    // 1. Tier 0 oversized tile owns ONLY oversized_custom_id (no leakage of local custom entities).
+    let tier0_id = oversized_tile_chunk_id(SpaceId(0));
+    let tier0 = reader.load_combined_tile(tier0_id).expect("load tier 0");
+    assert!(tier0.entities.is_empty());
+    assert_eq!(tier0.custom_entities.len(), 1);
+    assert_eq!(tier0.custom_entities[0].entity_id, oversized_custom_id);
+    assert_eq!(
+        tier0.header.entity_count as usize,
+        tier0.entities.len() + tier0.custom_entities.len()
+    );
+
+    // 2. Cell (0, 0) Tier 1 tile owns ONLY local_custom_id (no leakage of oversized_custom_id).
+    let cell00_bbox = Aabb3::new([5.0, 5.0, -1.0], [25.0, 25.0, 2.0]).expect("bbox");
+    let cell00_tiles = reader
+        .query_space_tiles(SpaceId(0), &cell00_bbox, |_| true)
+        .expect("query cell00");
+    let cell00_local_id = *cell00_tiles
+        .iter()
+        .find(|&&id| id != tier0_id)
+        .expect("cell00 local tile");
+    let cell00 = reader
+        .load_combined_tile(cell00_local_id)
+        .expect("load cell00");
+    assert_eq!(cell00.entities.len(), 1);
+    assert_eq!(cell00.custom_entities.len(), 1);
+    assert_eq!(cell00.custom_entities[0].entity_id, local_custom_id);
+    assert_eq!(
+        cell00.header.entity_count as usize,
+        cell00.entities.len() + cell00.custom_entities.len()
+    );
+
+    // 3. Cell (2, 2) custom-only Tier 1 tile owns ONLY custom_only_id with entity_count == 1.
+    let cell22_bbox = Aabb3::new([205.0, 205.0, -1.0], [225.0, 225.0, 2.0]).expect("bbox");
+    let cell22_tiles = reader
+        .query_space_tiles(SpaceId(0), &cell22_bbox, |_| true)
+        .expect("query cell22");
+    let cell22_local_id = *cell22_tiles
+        .iter()
+        .find(|&&id| id != tier0_id)
+        .expect("cell22 local tile");
+    let cell22 = reader
+        .load_combined_tile(cell22_local_id)
+        .expect("load cell22");
+    assert!(cell22.entities.is_empty());
+    assert_eq!(cell22.custom_entities.len(), 1);
+    assert_eq!(cell22.custom_entities[0].entity_id, custom_only_id);
+    assert_eq!(cell22.header.entity_count, 1);
+}
+
+#[test]
+fn corrupt_tile_or_mismatched_blob_does_not_pollute_source_provenance() {
+    use cadf::{
+        local_tile_chunk_id, ChunkFlags, ChunkInput, CodecId, SnapshotWriter, CHUNK_ID_METADATA,
+        CHUNK_ID_TABLES,
+    };
+
+    let doc = Document::new();
+    let strings_bytes = doc.strings.encode().expect("strings");
+    let meta_bytes = doc.metadata.encode().expect("meta");
+    let tables_bytes = doc.tables.encode().expect("tables");
+    let corrupt_tile_id = local_tile_chunk_id(SpaceId(0), 0);
+    let blob_chunk_id = 0x2000_0000_0000_0000u64 | 1001u64;
+    // Tagged blob payload for blob_id = 1001.
+    let mut blob_payload = Vec::new();
+    blob_payload.extend_from_slice(b"CBLB");
+    blob_payload.extend_from_slice(&1001u64.to_le_bytes());
+    blob_payload.extend_from_slice(b"BLOB_1001");
+
+    let mut writer = SnapshotWriter::with_options(SnapshotWriteOptions::default());
+    writer.add_chunk(ChunkInput::New {
+        chunk_id: CHUNK_ID_STRINGS,
+        kind: ChunkKind::Strings,
+        flags: ChunkFlags::NONE,
+        codec_id: CodecId::Raw,
+        split_width: 1,
+        data: &strings_bytes,
+        dependencies: Vec::new(),
+    });
+    writer.add_chunk(ChunkInput::New {
+        chunk_id: CHUNK_ID_METADATA,
+        kind: ChunkKind::Metadata,
+        flags: ChunkFlags::NONE,
+        codec_id: CodecId::Raw,
+        split_width: 1,
+        data: &meta_bytes,
+        dependencies: Vec::new(),
+    });
+    writer.add_chunk(ChunkInput::New {
+        chunk_id: CHUNK_ID_TABLES,
+        kind: ChunkKind::Tables,
+        flags: ChunkFlags::NONE,
+        codec_id: CodecId::Raw,
+        split_width: 1,
+        data: &tables_bytes,
+        dependencies: Vec::new(),
+    });
+    writer.add_chunk(ChunkInput::New {
+        chunk_id: corrupt_tile_id,
+        kind: ChunkKind::SpatialTile,
+        flags: ChunkFlags::NONE,
+        codec_id: CodecId::Raw,
+        split_width: 1,
+        data: b"NOT_A_VALID_SPATIAL_TILE",
+        dependencies: Vec::new(),
+    });
+    writer.add_chunk(ChunkInput::New {
+        chunk_id: blob_chunk_id,
+        kind: ChunkKind::Blob,
+        flags: ChunkFlags::NONE,
+        codec_id: CodecId::Raw,
+        split_width: 1,
+        data: &blob_payload,
+        dependencies: Vec::new(),
+    });
+    let (bytes, _) = writer.write_to_vec().expect("write container");
+
+    let mut reader =
+        IndexedReader::open_indexed(CountingRangeSource::new(bytes), Limits::default(), &[])
+            .expect("open_indexed");
+    let prov_before = reader.source_provenance().len();
+
+    // Corrupt tile payload fails decode and must NOT enter source_provenance.
+    assert!(matches!(
+        reader.load_tile(corrupt_tile_id),
+        Err(Error::InvalidData(_))
+    ));
+    assert!(!reader.source_provenance().contains_key(&corrupt_tile_id));
+    assert_eq!(reader.source_provenance().len(), prov_before);
+
+    // Querying a different blob_id with colliding low-60 bits must fail and NOT record provenance.
+    let colliding_missing_id = (1u64 << 60) | 1001u64;
+    assert!(matches!(
+        reader.load_blob(colliding_missing_id),
+        Err(Error::ChunkNotFound(_))
+    ));
+    assert!(!reader.source_provenance().contains_key(&blob_chunk_id));
+    assert_eq!(reader.source_provenance().len(), prov_before);
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn open_indexed_path_roundtrip() {

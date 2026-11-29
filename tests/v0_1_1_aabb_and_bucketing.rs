@@ -581,3 +581,78 @@ fn stable_hilbert_bucketing_reuses_untouched_spatial_tiles_on_insert_and_delete(
         stats_del.chunks_encoded
     );
 }
+
+#[test]
+fn text_context_aabb_uses_style_fixed_height_when_text_height_is_zero() {
+    let mut doc = Document::new();
+    let style_name = doc.strings.intern("FIXED_12").expect("intern");
+    let font_name = doc.strings.intern("txt.shx").expect("intern");
+    let text_str = doc.strings.intern("HELLO").expect("intern");
+    doc.tables.text_styles.push(TextStyle {
+        id: TextStyleId(5),
+        name: style_name,
+        font: font_name,
+        fixed_height: 12.0,
+        width_factor: 1.5,
+        oblique_angle: 0.0,
+    });
+
+    let text = EntityGeometry::Text {
+        position: [100.0, 200.0, 0.0],
+        align_point: None,
+        height: 0.0,
+        rotation: 0.0,
+        text: text_str,
+        style_id: TextStyleId(5),
+        h_align: 0,
+        v_align: 0,
+        extrusion: None,
+    };
+
+    let aabb = text
+        .aabb_with_context(&doc.tables, &doc.strings)
+        .expect("aabb_with_context");
+    let ext = aabb.extent();
+    // 5 chars * 12.0 fixed_height * 1.5 width_factor * 1.25 = 112.5
+    assert!(
+        ext[0] >= 112.0,
+        "expected non-degenerate X extent from style.fixed_height, got {}",
+        ext[0]
+    );
+    // (1.25 - (-0.35)) * 12.0 = 19.2
+    assert!(
+        ext[1] >= 19.0,
+        "expected non-degenerate Y extent from style.fixed_height, got {}",
+        ext[1]
+    );
+}
+
+#[test]
+fn block_insert_missing_block_fallback_covers_rotated_and_extruded_minsert() {
+    let doc = Document::new();
+    let insert = EntityGeometry::BlockInsert {
+        block_id: BlockId(999),
+        position: [10.0, 20.0, 30.0],
+        scale: [1.0, 1.0, 1.0],
+        rotation: core::f64::consts::FRAC_PI_4,
+        rows: 3,
+        cols: 4,
+        row_spacing: 10.0,
+        col_spacing: 20.0,
+        extrusion: Some([0.0, 1.0, 0.0]),
+    };
+
+    // r_span = 2 * 10 = 20, c_span = 3 * 20 = 60 -> diagonal hypot(20, 60) = sqrt(4000) ~= 63.24555
+    let expected_span = (20.0_f64).hypot(60.0);
+    let aabb = insert
+        .aabb_with_context(&doc.tables, &doc.strings)
+        .expect("missing block fallback");
+
+    assert!((aabb.min[0] - (10.0 - expected_span)).abs() < 1e-9);
+    assert!((aabb.max[0] - (10.0 + expected_span)).abs() < 1e-9);
+    assert!((aabb.min[1] - (20.0 - expected_span)).abs() < 1e-9);
+    assert!((aabb.max[1] - (20.0 + expected_span)).abs() < 1e-9);
+    // Non-default extrusion must expand Z by +/- span as well.
+    assert!((aabb.min[2] - (30.0 - expected_span)).abs() < 1e-9);
+    assert!((aabb.max[2] - (30.0 + expected_span)).abs() < 1e-9);
+}

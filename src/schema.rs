@@ -903,14 +903,20 @@ impl EntityGeometry {
                 cols,
                 row_spacing,
                 col_spacing,
+                extrusion,
                 ..
             } => {
                 let r_span = abs_f64(f64::from(rows.saturating_sub(1)) * *row_spacing);
                 let c_span = abs_f64(f64::from(cols.saturating_sub(1)) * *col_spacing);
-                let span = max_f64(r_span, c_span);
+                let span = hypot_f64(r_span, c_span);
+                let z_span = if normalize_extrusion(*extrusion).is_some() {
+                    span
+                } else {
+                    0.0
+                };
                 Aabb3::new(
-                    [position[0] - span, position[1] - span, position[2]],
-                    [position[0] + span, position[1] + span, position[2]],
+                    [position[0] - span, position[1] - span, position[2] - z_span],
+                    [position[0] + span, position[1] + span, position[2] + z_span],
                 )
             }
         }
@@ -1019,23 +1025,28 @@ impl EntityGeometry {
                 ..
             } => {
                 let char_count = strings.get(*text).map_or(1usize, |s| s.chars().count());
-                let width_factor = tables
-                    .text_styles
-                    .iter()
-                    .find(|s| s.id == *style_id)
-                    .map_or(1.0, |s| {
-                        if s.width_factor.is_finite() {
-                            s.width_factor
-                        } else {
-                            1.0
-                        }
-                    });
+                let style = tables.text_styles.iter().find(|s| s.id == *style_id);
+                let width_factor = style.map_or(1.0, |s| {
+                    if s.width_factor.is_finite() {
+                        s.width_factor
+                    } else {
+                        1.0
+                    }
+                });
+                let fixed_height = style.map_or(0.0, |s| {
+                    if s.fixed_height.is_finite() && s.fixed_height > 0.0 {
+                        s.fixed_height
+                    } else {
+                        0.0
+                    }
+                });
+                let eff_height = if *height > 0.0 { *height } else { fixed_height };
                 let est_width = max_f64(1.0, char_count as f64)
-                    * *height
+                    * eff_height
                     * max_f64(1.0, abs_f64(width_factor))
                     * 1.25;
-                let y_min = -0.35 * *height;
-                let y_max = 1.25 * *height;
+                let y_min = -0.35 * eff_height;
+                let y_max = 1.25 * eff_height;
                 let local_corners = [
                     [0.0, y_min],
                     [est_width, y_min],
@@ -2569,15 +2580,15 @@ pub(crate) fn sin_cos_f64(angle: f64) -> (f64, f64) {
         return (0.0, 1.0);
     }
 
-    // Cody-Waite 3-part split of PI/2 (exact to 99 bits).
+    // Cody-Waite 3-part split of PI/2 (exact to 99 bits for |n| < 2^20).
     let pio2_hi = f64::from_bits(0x3FF9_21FB_5440_0000);
     let pio2_mid = f64::from_bits(0x3DD0_B461_1A60_0000);
     let pio2_lo = f64::from_bits(0x3BA3_198A_2E03_7073);
 
-    // Guard against i64 overflow for extreme angles.
-    let x = if abs_f64(angle) > 1.0e9 {
-        let turns = floor_f64(angle / core::f64::consts::TAU);
-        angle - turns * core::f64::consts::TAU
+    // Reduce large angles into (-TAU, TAU) via exact IEEE-754 remainder so Cody-Waite
+    // never overflows or loses |r| <= PI/4 even at extreme finite angles (±f64::MAX).
+    let x = if abs_f64(angle) > 1_000_000.0 {
+        angle % core::f64::consts::TAU
     } else {
         angle
     };
@@ -2711,17 +2722,31 @@ mod tests {
         for &a in &angles {
             let (s, c) = sin_cos_f64(a);
             assert!(
-                abs_f64(s * s + c * c - 1.0) < 1e-12,
+                s.is_finite() && c.is_finite() && abs_f64(s * s + c * c - 1.0) < 1e-14,
                 "unit circle failed for {a}"
             );
             #[cfg(feature = "std")]
             {
                 let (es, ec) = a.sin_cos();
                 assert!(
-                    (s - es).abs() < 1e-12 && (c - ec).abs() < 1e-12,
+                    (s - es).abs() < 1e-14 && (c - ec).abs() < 1e-14,
                     "sin_cos_f64({a}) mismatch: got ({s}, {c}) vs ({es}, {ec})"
                 );
             }
+        }
+
+        // Extreme finite angles must never diverge or produce NaN/Inf.
+        let extreme_angles = [1.0e9, -1.0e9, 1.255e33, -1.255e33, 1.7e308, -1.7e308];
+        for &a in &extreme_angles {
+            let (s, c) = sin_cos_f64(a);
+            assert!(
+                s.is_finite() && c.is_finite(),
+                "sin_cos_f64({a}) produced non-finite ({s}, {c})"
+            );
+            assert!(
+                abs_f64(s * s + c * c - 1.0) < 1e-12,
+                "unit circle failed for extreme angle {a}: ({s}, {c})"
+            );
         }
     }
 }

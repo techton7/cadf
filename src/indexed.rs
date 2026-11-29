@@ -308,7 +308,7 @@ impl<S: ChunkSource> IndexedReader<S> {
     ///
     /// Returns [`Error::ChunkNotFound`] if `chunk_id` is absent from the TOC, or
     /// [`Error::InvalidData`] if `chunk_id` is not a [`ChunkKind::SpatialTile`]. Records the
-    /// decoded chunk's [`ChunkProvenance`] on success.
+    /// decoded chunk's [`ChunkProvenance`] only after decoding succeeds.
     pub fn load_tile(&mut self, chunk_id: u64) -> Result<SpatialTile> {
         let entry = self
             .container
@@ -320,14 +320,6 @@ impl<S: ChunkSource> IndexedReader<S> {
         }
 
         let payload = self.container.read_decoded_chunk(chunk_id)?;
-        self.source_provenance.insert(
-            chunk_id,
-            ChunkProvenance {
-                entry,
-                uncompressed_hash: xxh3_64(&payload),
-            },
-        );
-
         let limits = *self.container.limits();
         let mut tile = SpatialTile::decode(&payload, &limits, &mut self.decode_budget)?;
         if tile.header.tier == SpatialTier::LocalHilbert {
@@ -335,26 +327,76 @@ impl<S: ChunkSource> IndexedReader<S> {
                 tile.tile_slot = slot;
             }
         }
+        self.source_provenance.insert(
+            chunk_id,
+            ChunkProvenance {
+                entry,
+                uncompressed_hash: xxh3_64(&payload),
+            },
+        );
         Ok(tile)
     }
 
-    /// Lazily loads a single [`SpatialTile`] chunk and pairs its core entities with all matching
-    /// [`CustomEntityEnvelope`]s from [`IndexedReader::extensions`] whose `space_id`, `aabb`,
-    /// and `layer_id` intersect the tile header.
+    /// Deterministically resolves the unique spatial tile chunk ID that owns `env`.
+    ///
+    /// Checks all Tier 1 [`PackedRTree`] leaves for `env.space_id` whose AABB encloses
+    /// `env.aabb` and whose [`crate::LayerSummary`] contains `env.layer_id`, breaking ties
+    /// by smallest bounding volume/area and then lowest `chunk_id`. Falls back to the
+    /// space's Tier 0 (`Oversized`) tile chunk ID if no Tier 1 leaf encloses `env`.
+    #[must_use]
+    fn custom_entity_owner_chunk_id(&self, env: &CustomEntityEnvelope) -> Option<u64> {
+        if let Some(rtree) = self.rtrees.get(&env.space_id) {
+            let mut best: Option<(f64, u64)> = None;
+            for leaf in rtree.leaves() {
+                if aabb_encloses(&leaf.aabb, &env.aabb) && leaf.layer_summary.contains(env.layer_id)
+                {
+                    let measure = aabb_measure(&leaf.aabb);
+                    let replace = match best {
+                        None => true,
+                        Some((best_measure, best_id)) => match measure.total_cmp(&best_measure) {
+                            core::cmp::Ordering::Less => true,
+                            core::cmp::Ordering::Equal => leaf.chunk_id < best_id,
+                            core::cmp::Ordering::Greater => false,
+                        },
+                    };
+                    if replace {
+                        best = Some((measure, leaf.chunk_id));
+                    }
+                }
+            }
+            if let Some((_, owner_id)) = best {
+                return Some(owner_id);
+            }
+        }
+        self.oversized_tiles.get(&env.space_id).copied()
+    }
+
+    /// Lazily loads a single [`SpatialTile`] chunk and pairs its core entities with only those
+    /// [`CustomEntityEnvelope`]s from [`IndexedReader::extensions`] deterministically owned by
+    /// `chunk_id` (preventing cross-tile leakage between Tier 0 and Tier 1 tiles).
+    ///
+    /// Updates `header.entity_count` to `entities.len() + custom_entities.len()`.
     pub fn load_combined_tile(&mut self, chunk_id: u64) -> Result<CombinedSpatialTile> {
-        let tile = self.load_tile(chunk_id)?;
+        let mut tile = self.load_tile(chunk_id)?;
         let mut custom_entities: Vec<CustomEntityEnvelope> = self
             .extensions
             .custom_entities
             .iter()
             .filter(|env| {
                 env.space_id == tile.header.space_id
-                    && env.aabb.intersects(&tile.header.aabb)
-                    && tile.header.layer_summary.contains(env.layer_id)
+                    && aabb_encloses(&tile.header.aabb, &env.aabb)
+                    && self.custom_entity_owner_chunk_id(env) == Some(chunk_id)
             })
             .cloned()
             .collect();
         custom_entities.sort_unstable_by_key(|env| (env.draw_order, env.entity_id));
+        let total_count = tile
+            .entities
+            .len()
+            .checked_add(custom_entities.len())
+            .ok_or(Error::InvalidData("combined tile entity count overflow"))?;
+        tile.header.entity_count = u32::try_from(total_count)
+            .map_err(|_| Error::InvalidData("combined tile entity count exceeds u32"))?;
         Ok(CombinedSpatialTile {
             tile_slot: tile.tile_slot,
             header: tile.header,
@@ -486,15 +528,15 @@ impl<S: ChunkSource> IndexedReader<S> {
             };
             if entry.kind == expected_kind {
                 let payload = self.container.read_decoded_chunk(candidate)?;
-                self.source_provenance.insert(
-                    candidate,
-                    ChunkProvenance {
-                        entry,
-                        uncompressed_hash: xxh3_64(&payload),
-                    },
-                );
                 let (decoded_id, raw) = decode_tagged_payload(candidate, prefix, magic, &payload)?;
                 if decoded_id == target_id {
+                    self.source_provenance.insert(
+                        candidate,
+                        ChunkProvenance {
+                            entry,
+                            uncompressed_hash: xxh3_64(&payload),
+                        },
+                    );
                     return Ok(raw);
                 }
             }
@@ -505,15 +547,15 @@ impl<S: ChunkSource> IndexedReader<S> {
         if let Some(entry) = self.container.chunk_entry(target_id).cloned() {
             if entry.kind == expected_kind {
                 let payload = self.container.read_decoded_chunk(target_id)?;
-                self.source_provenance.insert(
-                    target_id,
-                    ChunkProvenance {
-                        entry,
-                        uncompressed_hash: xxh3_64(&payload),
-                    },
-                );
                 let (decoded_id, raw) = decode_tagged_payload(target_id, prefix, magic, &payload)?;
                 if decoded_id == target_id {
+                    self.source_provenance.insert(
+                        target_id,
+                        ChunkProvenance {
+                            entry,
+                            uncompressed_hash: xxh3_64(&payload),
+                        },
+                    );
                     return Ok(raw);
                 }
             }
@@ -522,6 +564,27 @@ impl<S: ChunkSource> IndexedReader<S> {
         Err(Error::ChunkNotFound(
             prefix | (target_id & CHUNK_LOW60_MASK),
         ))
+    }
+}
+
+#[must_use]
+fn aabb_encloses(outer: &Aabb3, inner: &Aabb3) -> bool {
+    outer.min[0] <= inner.min[0]
+        && outer.min[1] <= inner.min[1]
+        && outer.min[2] <= inner.min[2]
+        && outer.max[0] >= inner.max[0]
+        && outer.max[1] >= inner.max[1]
+        && outer.max[2] >= inner.max[2]
+}
+
+#[must_use]
+fn aabb_measure(aabb: &Aabb3) -> f64 {
+    let [dx, dy, dz] = aabb.extent();
+    let area = dx * dy;
+    if dz > 0.0 {
+        area * dz
+    } else {
+        area
     }
 }
 

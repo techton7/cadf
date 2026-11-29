@@ -950,16 +950,16 @@ fn snap_pow2_floor(x: f64) -> f64 {
 }
 
 fn quantize_grid_coord(coord: f64, cell_size: f64) -> i64 {
-    let q = floor_f64(coord / cell_size);
-    if !q.is_finite() {
-        return 0;
-    }
     const MIN_GRID: f64 = -4_503_599_627_370_496.0; // -2^52
     const MAX_GRID: f64 = 4_503_599_627_370_496.0; // +2^52
-    if q <= MIN_GRID {
-        MIN_GRID as i64
-    } else if q >= MAX_GRID {
+    let q = floor_f64(coord / cell_size);
+    if q.is_nan() {
+        return 0;
+    }
+    if q == f64::INFINITY || q >= MAX_GRID {
         MAX_GRID as i64
+    } else if q == f64::NEG_INFINITY || q <= MIN_GRID {
+        MIN_GRID as i64
     } else {
         q as i64
     }
@@ -1608,5 +1608,38 @@ impl<'a> SpatialCursor<'a> {
         let y = self.read_finite_f64(label)?;
         let z = self.read_finite_f64(label)?;
         Ok([x, y, z])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantize_grid_coord_saturates_monotonically_at_extremes() {
+        const MIN_GRID: i64 = -4_503_599_627_370_496;
+        const MAX_GRID: i64 = 4_503_599_627_370_496;
+
+        assert_eq!(quantize_grid_coord(f64::NAN, 1.0), 0);
+        // Tiny cell_size causes coord / cell_size to overflow to +/-infinity.
+        assert_eq!(quantize_grid_coord(1.0e300, 1.0e-20), MAX_GRID);
+        assert_eq!(quantize_grid_coord(-1.0e300, 1.0e-20), MIN_GRID);
+        assert_eq!(quantize_grid_coord(1.0e308, 0.5), MAX_GRID);
+        assert_eq!(quantize_grid_coord(-1.0e308, 0.5), MIN_GRID);
+
+        // Monotonic ordering across extreme negative to positive values.
+        let coords = [-1.0e308, -1.0e300, -100.0, 0.0, 100.0, 1.0e300, 1.0e308];
+        let quantized: Vec<i64> = coords
+            .iter()
+            .map(|&c| quantize_grid_coord(c, 1.0e-20))
+            .collect();
+        for pair in quantized.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "quantize_grid_coord not monotonic: {} > {}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 }
