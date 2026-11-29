@@ -16,6 +16,9 @@ exclude = ["/.ah"]
 default = ["std", "lz4"]
 std = []
 lz4 = ["dep:lz4_flex"]
+codec-pco = ["std", "dep:pco"]
+codec-zstd = ["dep:ruzstd"]
+codec-zstd-native = ["std", "dep:zstd"]
 
 [[bin]]
 name = "cadf"
@@ -25,3 +28,8 @@ required-features = ["std"]
 [dependencies]
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode", "checked-decode"], optional = true }
+pco = { version = "1.1", optional = true }
+ruzstd = { version = "0.9", default-features = false, features = ["hash"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zstd = { version = "0.13", optional = true }
