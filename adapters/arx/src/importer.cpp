@@ -67,6 +67,26 @@ struct CadfByteBufferGuard {
     CadfByteBufferGuard() = default;
 };
 
+struct ScopedUndoDisable {
+    AcDbDatabase* db = nullptr;
+    bool was_recording = false;
+    explicit ScopedUndoDisable(AcDbDatabase* target_db) : db(target_db) {
+        if (db != nullptr) {
+            was_recording = db->undoRecording();
+            if (was_recording) {
+                db->disableUndoRecording(true);
+            }
+        }
+    }
+    ~ScopedUndoDisable() {
+        if (db != nullptr && was_recording) {
+            db->disableUndoRecording(false);
+        }
+    }
+    ScopedUndoDisable(const ScopedUndoDisable&) = delete;
+    ScopedUndoDisable& operator=(const ScopedUndoDisable&) = delete;
+};
+
 std::string_view sv_from_cadf(CadfStrView v) {
     if (v.ptr == nullptr || v.len == 0) {
         return {};
@@ -159,13 +179,13 @@ bool iequals_ascii(std::string_view a, std::string_view b) {
     return true;
 }
 
-void clear_btr_entities(AcDbBlockTableRecord* btr, bool preserve_viewports) {
+bool clear_btr_entities(AcDbBlockTableRecord* btr, bool preserve_viewports) {
     if (btr == nullptr) {
-        return;
+        return false;
     }
     AcDbBlockTableRecordIterator* raw_it = nullptr;
     if (btr->newIterator(raw_it) != Acad::eOk || raw_it == nullptr) {
-        return;
+        return false;
     }
     std::vector<AcDbObjectId> to_erase;
     for (; !raw_it->done(); raw_it->step()) {
@@ -176,13 +196,17 @@ void clear_btr_entities(AcDbBlockTableRecord* btr, bool preserve_viewports) {
     }
     delete raw_it;
 
+    bool preserved_existing = false;
     for (const AcDbObjectId& id : to_erase) {
         AcDbObjectPointer<AcDbEntity> ent(id, AcDb::kForWrite);
         if (ent.openStatus() == Acad::eOk) {
             if (preserve_viewports && AcDbViewport::cast(ent.object()) != nullptr) {
+                preserved_existing = true;
                 continue;
             }
-            ent->erase();
+            if (ent->erase() != Acad::eOk) {
+                preserved_existing = true;
+            }
         }
     }
 
@@ -194,6 +218,7 @@ void clear_btr_entities(AcDbBlockTableRecord* btr, bool preserve_viewports) {
         sort_tbl.acquire(raw_sort);
         sort_tbl->erase();
     }
+    return preserved_existing;
 }
 
 void unlock_and_thaw_all_layers(AcDbDatabase* db) {
@@ -726,23 +751,44 @@ AcDbEntity* create_entity_from_batch(const CadfReadBatchView& batch,
             const std::uint32_t v0 = batch.lwpolylines.vertex_offsets[idx];
             const std::uint32_t v1 = batch.lwpolylines.vertex_offsets[idx + 1];
             const std::uint32_t nverts = v1 - v0;
-            std::vector<double> bulges(nverts, 0.0);
-            std::vector<double> swidths(nverts, 0.0);
-            std::vector<double> ewidths(nverts, 0.0);
 
-            if (batch.lwpolylines.bulge_offsets != nullptr && batch.lwpolylines.bulges != nullptr) {
-                const std::uint32_t b0 = batch.lwpolylines.bulge_offsets[idx];
-                const std::uint32_t b1 = batch.lwpolylines.bulge_offsets[idx + 1];
+            const std::uint32_t b0 =
+                (batch.lwpolylines.bulge_offsets != nullptr && batch.lwpolylines.bulges != nullptr)
+                    ? batch.lwpolylines.bulge_offsets[idx]
+                    : 0;
+            const std::uint32_t b1 =
+                (batch.lwpolylines.bulge_offsets != nullptr && batch.lwpolylines.bulges != nullptr)
+                    ? batch.lwpolylines.bulge_offsets[idx + 1]
+                    : 0;
+            const std::uint32_t w0 =
+                (batch.lwpolylines.width_offsets != nullptr && batch.lwpolylines.widths != nullptr)
+                    ? batch.lwpolylines.width_offsets[idx]
+                    : 0;
+            const std::uint32_t w1 =
+                (batch.lwpolylines.width_offsets != nullptr && batch.lwpolylines.widths != nullptr)
+                    ? batch.lwpolylines.width_offsets[idx + 1]
+                    : 0;
+
+            auto* pl = new AcDbPolyline(static_cast<unsigned int>(nverts));
+            pl->setNormal(
+                read_normal(batch.lwpolylines.has_extrusion, batch.lwpolylines.extrusions, idx));
+            pl->setElevation(batch.lwpolylines.elevations[idx]);
+
+            if (b0 == b1 && w0 == w1) {
+                for (std::uint32_t k = 0; k < nverts; ++k) {
+                    const auto& pt = batch.lwpolylines.vertices[v0 + k];
+                    pl->addVertexAt(k, AcGePoint2d(pt[0], pt[1]), 0.0, 0.0, 0.0);
+                }
+            } else {
+                std::vector<double> bulges(nverts, 0.0);
+                std::vector<double> swidths(nverts, 0.0);
+                std::vector<double> ewidths(nverts, 0.0);
                 for (std::uint32_t bi = b0; bi < b1; ++bi) {
                     const auto& b = batch.lwpolylines.bulges[bi];
                     if (b.vertex_index < nverts) {
                         bulges[b.vertex_index] = b.bulge;
                     }
                 }
-            }
-            if (batch.lwpolylines.width_offsets != nullptr && batch.lwpolylines.widths != nullptr) {
-                const std::uint32_t w0 = batch.lwpolylines.width_offsets[idx];
-                const std::uint32_t w1 = batch.lwpolylines.width_offsets[idx + 1];
                 for (std::uint32_t wi = w0; wi < w1; ++wi) {
                     const auto& w = batch.lwpolylines.widths[wi];
                     if (w.vertex_index < nverts) {
@@ -750,19 +796,14 @@ AcDbEntity* create_entity_from_batch(const CadfReadBatchView& batch,
                         ewidths[w.vertex_index] = w.end_width;
                     }
                 }
-            }
-
-            auto* pl = new AcDbPolyline(static_cast<unsigned int>(nverts));
-            pl->setNormal(
-                read_normal(batch.lwpolylines.has_extrusion, batch.lwpolylines.extrusions, idx));
-            pl->setElevation(batch.lwpolylines.elevations[idx]);
-            for (std::uint32_t k = 0; k < nverts; ++k) {
-                const auto& pt = batch.lwpolylines.vertices[v0 + k];
-                pl->addVertexAt(k,
-                                AcGePoint2d(pt[0], pt[1]),
-                                bulges[k],
-                                swidths[k],
-                                ewidths[k]);
+                for (std::uint32_t k = 0; k < nverts; ++k) {
+                    const auto& pt = batch.lwpolylines.vertices[v0 + k];
+                    pl->addVertexAt(k,
+                                    AcGePoint2d(pt[0], pt[1]),
+                                    bulges[k],
+                                    swidths[k],
+                                    ewidths[k]);
+                }
             }
             pl->setClosed(batch.lwpolylines.closed[idx] ? Adesk::kTrue : Adesk::kFalse);
             return pl;
@@ -991,9 +1032,10 @@ bool import_space_entities(const CadfDoc* doc,
                            std::uint32_t space_id,
                            AcDbBlockTableRecord* btr,
                            const ImportTables& tables,
+                           bool preserved_existing_entities,
                            std::string& err) {
     CadfSpaceReaderGuard reader_guard;
-    if (cadf_doc_read_space_begin(doc, space_id, 4096, &reader_guard.reader) != CADF_OK) {
+    if (cadf_doc_read_space_begin(doc, space_id, 16384, &reader_guard.reader) != CADF_OK) {
         err = last_ffi_err("cadf_doc_read_space_begin");
         return false;
     }
@@ -1027,11 +1069,13 @@ bool import_space_entities(const CadfDoc* doc,
                 stamp_entity_id(ent, cp.entity_id);
             }
             ent->close();
-            ordered_ids.append(ent_id);
+            if (preserved_existing_entities) {
+                ordered_ids.append(ent_id);
+            }
         }
     }
 
-    if (ordered_ids.length() > 1) {
+    if (preserved_existing_entities && ordered_ids.length() > 1) {
         AcDbSortentsTable* raw_sort = nullptr;
         if (btr->getSortentsTable(raw_sort, AcDb::kForWrite, true) == Acad::eOk &&
             raw_sort != nullptr) {
@@ -1124,11 +1168,11 @@ bool import_blocks_topo(AcDbDatabase* db,
             err = "failed to open block record for write: " + std::string(name_sv);
             return false;
         }
-        clear_btr_entities(btr.object(), false);
+        const bool preserved = clear_btr_entities(btr.object(), false);
         btr->setOrigin(AcGePoint3d(info.base_point[0], info.base_point[1], info.base_point[2]));
         stamp_space_id(btr.object(), info.space_id);
 
-        if (!import_space_entities(doc, info.space_id, btr.object(), tables, err)) {
+        if (!import_space_entities(doc, info.space_id, btr.object(), tables, preserved, err)) {
             return false;
         }
     }
@@ -1155,13 +1199,14 @@ bool import_layouts(AcDbDatabase* db,
     }
 
     // Clear existing ModelSpace first.
+    bool ms_preserved = false;
     {
         AcDbObjectPointer<AcDbBlockTableRecord> ms_btr(ms_btr_id, AcDb::kForWrite);
         if (ms_btr.openStatus() != Acad::eOk) {
             err = "failed to open ModelSpace for write";
             return false;
         }
-        clear_btr_entities(ms_btr.object(), false);
+        ms_preserved = clear_btr_entities(ms_btr.object(), false);
     }
 
     AcDbLayoutManager* layout_mgr =
@@ -1186,7 +1231,8 @@ bool import_layouts(AcDbDatabase* db,
                 return false;
             }
             stamp_space_id(ms_btr.object(), info.space_id);
-            if (!import_space_entities(doc, info.space_id, ms_btr.object(), tables, err)) {
+            if (!import_space_entities(
+                    doc, info.space_id, ms_btr.object(), tables, ms_preserved, err)) {
                 return false;
             }
             imported_model = true;
@@ -1217,9 +1263,10 @@ bool import_layouts(AcDbDatabase* db,
             if (ps_btr.openStatus() != Acad::eOk) {
                 continue;
             }
-            clear_btr_entities(ps_btr.object(), true);
+            const bool ps_preserved = clear_btr_entities(ps_btr.object(), true);
             stamp_space_id(ps_btr.object(), info.space_id);
-            if (!import_space_entities(doc, info.space_id, ps_btr.object(), tables, err)) {
+            if (!import_space_entities(
+                    doc, info.space_id, ps_btr.object(), tables, ps_preserved, err)) {
                 return false;
             }
         }
@@ -1277,7 +1324,7 @@ bool import_layouts(AcDbDatabase* db,
         AcDbObjectPointer<AcDbBlockTableRecord> ms_btr(ms_btr_id, AcDb::kForWrite);
         if (ms_btr.openStatus() == Acad::eOk) {
             stamp_space_id(ms_btr.object(), 0);
-            if (!import_space_entities(doc, 0, ms_btr.object(), tables, err)) {
+            if (!import_space_entities(doc, 0, ms_btr.object(), tables, ms_preserved, err)) {
                 return false;
             }
         }
@@ -1304,6 +1351,8 @@ bool cadf_import_into_db(AcDbDatabase* db, const char* path_utf8, std::string& e
         err = last_ffi_err("cadf_doc_open_path");
         return false;
     }
+
+    ScopedUndoDisable undo_guard(db);
 
     if (ensure_cadf_regapp(db) != Acad::eOk) {
         err = "failed to register RegApp CADF";

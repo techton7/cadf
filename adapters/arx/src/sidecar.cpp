@@ -13,6 +13,8 @@ namespace cadf_arx {
 
 namespace {
 
+static constexpr const ACHAR* kCadfRegAppW = ACRX_T("CADF");
+
 struct ResbufGuard {
     resbuf* rb = nullptr;
     explicit ResbufGuard(resbuf* p = nullptr) : rb(p) {}
@@ -104,23 +106,83 @@ Acad::ErrorStatus ensure_cadf_regapp(AcDbDatabase* db) {
 }
 
 Acad::ErrorStatus stamp_entity_id(AcDbObject* obj, std::uint64_t entity_id) {
-    char buf[40];
-    std::snprintf(buf, sizeof(buf), "CADF_EID:%016llx",
-                  static_cast<unsigned long long>(entity_id));
-    return stamp_tagged_string(obj, buf);
+    if (obj == nullptr) {
+        return Acad::eNullEntityPointer;
+    }
+    static constexpr const char kPrefix[] = "CADF_EID:";
+    static constexpr const char kHex[] = "0123456789abcdef";
+    ACHAR val_buf[32];
+    for (std::size_t i = 0; i < 9; ++i) {
+        val_buf[i] = static_cast<ACHAR>(kPrefix[i]);
+    }
+    for (int i = 0; i < 16; ++i) {
+        const unsigned int nibble =
+            static_cast<unsigned int>((entity_id >> (60 - i * 4)) & 0xFULL);
+        val_buf[9 + i] = static_cast<ACHAR>(kHex[nibble]);
+    }
+    val_buf[25] = static_cast<ACHAR>(0);
+
+    resbuf rb_val{};
+    rb_val.rbnext = nullptr;
+    rb_val.restype = AcDb::kDxfXdAsciiString;
+    rb_val.resval.rstring = val_buf;
+
+    resbuf rb_app{};
+    rb_app.rbnext = &rb_val;
+    rb_app.restype = AcDb::kDxfRegAppName;
+    rb_app.resval.rstring = const_cast<ACHAR*>(kCadfRegAppW);
+
+    return obj->setXData(&rb_app);
 }
 
 std::optional<std::uint64_t> read_entity_id(const AcDbObject* obj) {
-    auto hex = read_tagged_string(obj, "CADF_EID:");
-    if (!hex.has_value() || hex->empty()) {
+    if (obj == nullptr) {
         return std::nullopt;
     }
-    char* end = nullptr;
-    const unsigned long long val = std::strtoull(hex->c_str(), &end, 16);
-    if (end == hex->c_str() || val == 0) {
+    ResbufGuard rb(obj->xData(kCadfRegAppW));
+    if (rb.rb == nullptr) {
         return std::nullopt;
     }
-    return static_cast<std::uint64_t>(val);
+    static constexpr const char kPrefix[] = "CADF_EID:";
+    for (const resbuf* cur = rb.rb; cur != nullptr; cur = cur->rbnext) {
+        if (cur->restype == AcDb::kDxfXdAsciiString && cur->resval.rstring != nullptr) {
+            const ACHAR* s = cur->resval.rstring;
+            bool match = true;
+            for (std::size_t i = 0; i < 9; ++i) {
+                if (s[i] != static_cast<ACHAR>(kPrefix[i])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) {
+                continue;
+            }
+            const ACHAR* p = s + 9;
+            std::uint64_t val = 0;
+            std::size_t digits = 0;
+            while (*p != static_cast<ACHAR>(0)) {
+                const auto ch = static_cast<unsigned int>(*p);
+                std::uint64_t d = 0;
+                if (ch >= '0' && ch <= '9') {
+                    d = static_cast<std::uint64_t>(ch - '0');
+                } else if (ch >= 'a' && ch <= 'f') {
+                    d = static_cast<std::uint64_t>(10 + (ch - 'a'));
+                } else if (ch >= 'A' && ch <= 'F') {
+                    d = static_cast<std::uint64_t>(10 + (ch - 'A'));
+                } else {
+                    break;
+                }
+                val = (val << 4) | d;
+                ++digits;
+                ++p;
+            }
+            if (digits == 0 || val == 0) {
+                return std::nullopt;
+            }
+            return val;
+        }
+    }
+    return std::nullopt;
 }
 
 Acad::ErrorStatus stamp_space_id(AcDbObject* obj, std::uint32_t space_id) {

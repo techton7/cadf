@@ -49,7 +49,7 @@ pub struct CadfCancelToken {
 pub struct CadfSpaceReader {
     pub(crate) space_id: SpaceId,
     pub(crate) entities: Vec<Entity>,
-    pub(crate) strings: StringPool,
+    pub(crate) strings: Arc<StringPool>,
     pub(crate) cursor: usize,
     pub(crate) max_batch_entities: usize,
 }

@@ -19,9 +19,9 @@ use crate::container::{
 use crate::error::{Error, Result};
 use crate::extensions::{
     decode_extensions_chunk, detect_stale_bindings, encode_extensions_chunk,
-    purge_unreferenced_tables_by_space, reconcile_extensions_on_save, verify_referential_integrity,
-    BindingKind, CustomEntityEnvelope, ExtensionRecord, ExtensionStore, IntegrityIssue,
-    PurgeReport, ReconcileOptions, ReconcileReport,
+    purge_unreferenced_tables_by_space, reconcile_extensions_on_save_iter,
+    verify_referential_integrity, BindingKind, CustomEntityEnvelope, ExtensionRecord,
+    ExtensionStore, IntegrityIssue, PurgeReport, ReconcileOptions, ReconcileReport,
 };
 use crate::hash::{verify_xxh3_64, xxh3_64};
 use crate::limits::{
@@ -34,8 +34,8 @@ pub use crate::semantic_diff::{
     SemanticDiffOptions, SemanticDiffReport,
 };
 use crate::spatial::{
-    partition_space_with_custom_entities_with_context, LayerSummary, PackedRTree, PartitionConfig,
-    SpatialTier, SpatialTile, SpatialTileHeader, MAX_LOCAL_TILE_SLOTS,
+    partition_space_refs_with_context, LayerSummary, PackedRTree, PartitionConfig, SpatialTier,
+    SpatialTile, MAX_LOCAL_TILE_SLOTS,
 };
 use crate::tables::{
     BlockDefinition, BlockId, CoreTables, Layer, LayerId, Layout, Linetype, LinetypeId, Metadata,
@@ -207,8 +207,11 @@ impl Document {
     /// Reconciles extension bindings against live core entities and removes any blobs
     /// that became unreferenced after `CascadeDelete` or `DropExtension`.
     pub fn reconcile_extensions(&mut self, options: ReconcileOptions) -> Result<ReconcileReport> {
-        let core_entities = self.all_core_entities();
-        let report = reconcile_extensions_on_save(&core_entities, &mut self.extensions, options)?;
+        let report = reconcile_extensions_on_save_iter(
+            self.spaces.values().flat_map(|v| v.iter()),
+            &mut self.extensions,
+            options,
+        )?;
         for blob_id in &report.dropped_unreferenced_blob_ids {
             self.blobs.remove(blob_id);
         }
@@ -507,13 +510,19 @@ impl Document {
         reconcile_options: ReconcileOptions,
     ) -> Result<BuiltDocumentChunks> {
         let mut reconciled_extensions = self.extensions.clone();
-        let all_core = self.all_core_entities();
-        let reconcile_report =
-            reconcile_extensions_on_save(&all_core, &mut reconciled_extensions, reconcile_options)?;
-        let dropped_blobs: BTreeSet<u64> = reconcile_report
-            .dropped_unreferenced_blob_ids
-            .into_iter()
-            .collect();
+        let dropped_blobs: BTreeSet<u64> = if reconciled_extensions.records.is_empty() {
+            BTreeSet::new()
+        } else {
+            let reconcile_report = reconcile_extensions_on_save_iter(
+                self.spaces.values().flat_map(|v| v.iter()),
+                &mut reconciled_extensions,
+                reconcile_options,
+            )?;
+            reconcile_report
+                .dropped_unreferenced_blob_ids
+                .into_iter()
+                .collect()
+        };
 
         let mut chunks = Vec::new();
         let mut used_ids = BTreeSet::new();
@@ -573,22 +582,20 @@ impl Document {
         }
 
         for space_id in all_spaces {
-            let core_for_space = self.spaces.get(&space_id).cloned().unwrap_or_default();
-            let custom_for_space: Vec<CustomEntityEnvelope> = reconciled_extensions
+            let core_for_space: &[Entity] = self.spaces.get(&space_id).map_or(&[], Vec::as_slice);
+            let has_custom = reconciled_extensions
                 .custom_entities
                 .iter()
-                .filter(|c| c.space_id == space_id)
-                .cloned()
-                .collect();
+                .any(|c| c.space_id == space_id);
 
-            if core_for_space.is_empty() && custom_for_space.is_empty() {
+            if core_for_space.is_empty() && !has_custom {
                 continue;
             }
 
-            let partitioned = partition_space_with_custom_entities_with_context(
+            let partitioned = partition_space_refs_with_context(
                 space_id,
                 core_for_space,
-                custom_for_space,
+                &reconciled_extensions.custom_entities,
                 &self.tables,
                 &self.strings,
                 partition_config,
@@ -598,20 +605,7 @@ impl Document {
 
             if let Some(oversized) = &partitioned.oversized {
                 let tile_id = oversized_tile_chunk_id(space_id);
-                let wire_tile = SpatialTile {
-                    tile_slot: 0,
-                    header: SpatialTileHeader {
-                        space_id: oversized.header.space_id,
-                        tier: SpatialTier::Oversized,
-                        entity_count: u32::try_from(oversized.entities.len())
-                            .map_err(|_| Error::InvalidData("tile entity count exceeds u32"))?,
-                        aabb: oversized.header.aabb,
-                        rtc_origin: oversized.header.rtc_origin,
-                        layer_summary: oversized.header.layer_summary.clone(),
-                    },
-                    entities: oversized.entities.clone(),
-                };
-                let tile_bytes = wire_tile.encode()?;
+                let tile_bytes = SpatialTile::encode_refs(&oversized.header, &oversized.entities)?;
                 used_ids.insert(tile_id);
                 rtree_deps.push(tile_id);
                 chunks.push(BuiltChunk {
@@ -631,20 +625,7 @@ impl Document {
                     ));
                 }
                 let tile_id = local_tile_chunk_id(space_id, local.tile_slot);
-                let wire_tile = SpatialTile {
-                    tile_slot: local.tile_slot,
-                    header: SpatialTileHeader {
-                        space_id: local.header.space_id,
-                        tier: SpatialTier::LocalHilbert,
-                        entity_count: u32::try_from(local.entities.len())
-                            .map_err(|_| Error::InvalidData("tile entity count exceeds u32"))?,
-                        aabb: local.header.aabb,
-                        rtc_origin: local.header.rtc_origin,
-                        layer_summary: local.header.layer_summary.clone(),
-                    },
-                    entities: local.entities.clone(),
-                };
-                let tile_bytes = wire_tile.encode()?;
+                let tile_bytes = SpatialTile::encode_refs(&local.header, &local.entities)?;
                 used_ids.insert(tile_id);
                 rtree_deps.push(tile_id);
                 chunks.push(BuiltChunk {

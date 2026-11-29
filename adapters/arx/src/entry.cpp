@@ -109,6 +109,17 @@ void invoke_lisp_subr() {
     }
 
     resbuf* args = acedGetArgs();
+    struct ArgsGuard {
+        resbuf* rb = nullptr;
+        ~ArgsGuard() {
+            if (rb != nullptr) {
+                acutRelRb(rb);
+            }
+        }
+        ArgsGuard(const ArgsGuard&) = delete;
+        ArgsGuard& operator=(const ArgsGuard&) = delete;
+    } args_guard{args};
+
     if (args == nullptr || args->restype != RTSTR || args->resval.rstring == nullptr) {
         g_last_error = "Expected a single UTF-8 string path argument.";
         print_msg(g_last_error);

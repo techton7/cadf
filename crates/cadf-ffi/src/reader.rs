@@ -1,6 +1,7 @@
 //! Cursor-based per-space SoA reader yielding `CadfReadBatchView` in strict `(draw_order, entity_id)` order.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use cadf::{EntityGeometry, SpaceId, StringPool};
 
@@ -21,7 +22,7 @@ use crate::types::{
 struct BatchBacking {
     order_kinds: Vec<u8>,
     order_indices: Vec<u32>,
-    strings: StringPool,
+    strings: Arc<StringPool>,
 
     // Point
     pt_common: Vec<CadfCommonProps>,
@@ -177,7 +178,13 @@ pub unsafe extern "C" fn cadf_doc_read_space_begin(
         let inner = unsafe { &(*doc).doc };
         let sid = SpaceId(space_id);
         let mut entities = inner.spaces.get(&sid).cloned().unwrap_or_default();
-        entities.sort_unstable_by_key(|e| (e.common.draw_order, e.common.entity_id));
+        let is_sorted = entities.windows(2).all(|w| {
+            (w[0].common.draw_order, w[0].common.entity_id)
+                <= (w[1].common.draw_order, w[1].common.entity_id)
+        });
+        if !is_sorted {
+            entities.sort_unstable_by_key(|e| (e.common.draw_order, e.common.entity_id));
+        }
         let batch_size = if max_batch_entities == 0 {
             4096
         } else {
@@ -186,7 +193,7 @@ pub unsafe extern "C" fn cadf_doc_read_space_begin(
         let reader = Box::new(CadfSpaceReader {
             space_id: sid,
             entities,
-            strings: inner.strings.clone(),
+            strings: Arc::new(inner.strings.clone()),
             cursor: 0,
             max_batch_entities: batch_size,
         });
@@ -246,110 +253,202 @@ pub unsafe extern "C" fn cadf_space_reader_next_batch(
         let slice = &r.entities[r.cursor..end];
         r.cursor = end;
 
+        // Pre-count per-kind entity and variable-length sub-array sizes to eliminate Vec reallocations.
+        let mut n_pt = 0usize;
+        let mut n_ln = 0usize;
+        let mut n_ci = 0usize;
+        let mut n_ar = 0usize;
+        let mut n_el = 0usize;
+        let mut n_pl = 0usize;
+        let mut n_pl_verts = 0usize;
+        let mut n_lw = 0usize;
+        let mut n_lw_verts = 0usize;
+        let mut n_lw_bulges = 0usize;
+        let mut n_lw_widths = 0usize;
+        let mut n_sp = 0usize;
+        let mut n_sp_knots = 0usize;
+        let mut n_sp_cps = 0usize;
+        let mut n_sp_weights = 0usize;
+        let mut n_ha = 0usize;
+        let mut n_ha_loops = 0usize;
+        let mut n_ha_lverts = 0usize;
+        let mut n_ha_lbulges = 0usize;
+        let mut n_tx = 0usize;
+        let mut n_mt = 0usize;
+        let mut n_bi = 0usize;
+
+        for ent in slice {
+            match &ent.geometry {
+                EntityGeometry::Point(_) => n_pt += 1,
+                EntityGeometry::Line { .. } => n_ln += 1,
+                EntityGeometry::Circle { .. } => n_ci += 1,
+                EntityGeometry::Arc { .. } => n_ar += 1,
+                EntityGeometry::Ellipse { .. } => n_el += 1,
+                EntityGeometry::Polyline3d { vertices, .. } => {
+                    n_pl += 1;
+                    n_pl_verts += vertices.len();
+                }
+                EntityGeometry::LwPolyline {
+                    vertices,
+                    bulges,
+                    widths,
+                    ..
+                } => {
+                    n_lw += 1;
+                    n_lw_verts += vertices.len();
+                    n_lw_bulges += bulges.len();
+                    n_lw_widths += widths.len();
+                }
+                EntityGeometry::Spline {
+                    knots,
+                    control_points,
+                    weights,
+                    ..
+                } => {
+                    n_sp += 1;
+                    n_sp_knots += knots.len();
+                    n_sp_cps += control_points.len();
+                    n_sp_weights += weights.len();
+                }
+                EntityGeometry::Hatch { loops, .. } => {
+                    n_ha += 1;
+                    n_ha_loops += loops.len();
+                    for lp in loops {
+                        n_ha_lverts += lp.vertices.len();
+                        n_ha_lbulges += lp.bulges.len();
+                    }
+                }
+                EntityGeometry::Text { .. } => n_tx += 1,
+                EntityGeometry::MText { .. } => n_mt += 1,
+                EntityGeometry::BlockInsert { .. } => n_bi += 1,
+            }
+        }
+
+        let mut pl_voffs = Vec::with_capacity(n_pl + 1);
+        pl_voffs.push(0);
+        let mut lw_voffs = Vec::with_capacity(n_lw + 1);
+        lw_voffs.push(0);
+        let mut lw_boffs = Vec::with_capacity(n_lw + 1);
+        lw_boffs.push(0);
+        let mut lw_woffs = Vec::with_capacity(n_lw + 1);
+        lw_woffs.push(0);
+        let mut sp_koffs = Vec::with_capacity(n_sp + 1);
+        sp_koffs.push(0);
+        let mut sp_cpoffs = Vec::with_capacity(n_sp + 1);
+        sp_cpoffs.push(0);
+        let mut sp_woffs = Vec::with_capacity(n_sp + 1);
+        sp_woffs.push(0);
+        let mut ha_loop_offs = Vec::with_capacity(n_ha + 1);
+        ha_loop_offs.push(0);
+        let mut ha_lv_offs = Vec::with_capacity(n_ha_loops + 1);
+        ha_lv_offs.push(0);
+        let mut ha_lb_offs = Vec::with_capacity(n_ha_loops + 1);
+        ha_lb_offs.push(0);
+
         let mut backing = Box::new(BatchBacking {
             order_kinds: Vec::with_capacity(slice.len()),
             order_indices: Vec::with_capacity(slice.len()),
-            strings: r.strings.clone(),
-            pt_common: Vec::new(),
-            pt_pos: Vec::new(),
-            ln_common: Vec::new(),
-            ln_start: Vec::new(),
-            ln_end: Vec::new(),
-            ci_common: Vec::new(),
-            ci_center: Vec::new(),
-            ci_radius: Vec::new(),
-            ci_has_ext: Vec::new(),
-            ci_ext: Vec::new(),
-            ar_common: Vec::new(),
-            ar_center: Vec::new(),
-            ar_radius: Vec::new(),
-            ar_start: Vec::new(),
-            ar_end: Vec::new(),
-            ar_has_ext: Vec::new(),
-            ar_ext: Vec::new(),
-            el_common: Vec::new(),
-            el_center: Vec::new(),
-            el_major: Vec::new(),
-            el_ratio: Vec::new(),
-            el_start: Vec::new(),
-            el_end: Vec::new(),
-            el_has_ext: Vec::new(),
-            el_ext: Vec::new(),
-            pl_common: Vec::new(),
-            pl_closed: Vec::new(),
-            pl_voffs: vec![0],
-            pl_verts: Vec::new(),
-            lw_common: Vec::new(),
-            lw_closed: Vec::new(),
-            lw_elev: Vec::new(),
-            lw_has_ext: Vec::new(),
-            lw_ext: Vec::new(),
-            lw_voffs: vec![0],
-            lw_verts: Vec::new(),
-            lw_boffs: vec![0],
-            lw_bulges: Vec::new(),
-            lw_woffs: vec![0],
-            lw_widths: Vec::new(),
-            sp_common: Vec::new(),
-            sp_degree: Vec::new(),
-            sp_closed: Vec::new(),
-            sp_koffs: vec![0],
-            sp_knots: Vec::new(),
-            sp_cpoffs: vec![0],
-            sp_cps: Vec::new(),
-            sp_woffs: vec![0],
-            sp_weights: Vec::new(),
-            ha_common: Vec::new(),
-            ha_pattern_views: Vec::new(),
-            ha_solid: Vec::new(),
-            ha_angle: Vec::new(),
-            ha_scale: Vec::new(),
-            ha_elev: Vec::new(),
-            ha_has_ext: Vec::new(),
-            ha_ext: Vec::new(),
-            ha_loop_offs: vec![0],
-            ha_lv_offs: vec![0],
-            ha_lverts: Vec::new(),
-            ha_lb_offs: vec![0],
-            ha_lbulges: Vec::new(),
-            tx_common: Vec::new(),
-            tx_pos: Vec::new(),
-            tx_has_align: Vec::new(),
-            tx_align: Vec::new(),
-            tx_height: Vec::new(),
-            tx_rot: Vec::new(),
-            tx_views: Vec::new(),
-            tx_style: Vec::new(),
-            tx_halign: Vec::new(),
-            tx_valign: Vec::new(),
-            tx_has_ext: Vec::new(),
-            tx_ext: Vec::new(),
-            mt_common: Vec::new(),
-            mt_pos: Vec::new(),
-            mt_width: Vec::new(),
-            mt_height: Vec::new(),
-            mt_rot: Vec::new(),
-            mt_views: Vec::new(),
-            mt_style: Vec::new(),
-            mt_attach: Vec::new(),
-            mt_has_ext: Vec::new(),
-            mt_ext: Vec::new(),
-            bi_common: Vec::new(),
-            bi_block_id: Vec::new(),
-            bi_pos: Vec::new(),
-            bi_scale: Vec::new(),
-            bi_rot: Vec::new(),
-            bi_rows: Vec::new(),
-            bi_cols: Vec::new(),
-            bi_row_sp: Vec::new(),
-            bi_col_sp: Vec::new(),
-            bi_has_ext: Vec::new(),
-            bi_ext: Vec::new(),
+            strings: Arc::clone(&r.strings),
+            pt_common: Vec::with_capacity(n_pt),
+            pt_pos: Vec::with_capacity(n_pt),
+            ln_common: Vec::with_capacity(n_ln),
+            ln_start: Vec::with_capacity(n_ln),
+            ln_end: Vec::with_capacity(n_ln),
+            ci_common: Vec::with_capacity(n_ci),
+            ci_center: Vec::with_capacity(n_ci),
+            ci_radius: Vec::with_capacity(n_ci),
+            ci_has_ext: Vec::with_capacity(n_ci),
+            ci_ext: Vec::with_capacity(n_ci),
+            ar_common: Vec::with_capacity(n_ar),
+            ar_center: Vec::with_capacity(n_ar),
+            ar_radius: Vec::with_capacity(n_ar),
+            ar_start: Vec::with_capacity(n_ar),
+            ar_end: Vec::with_capacity(n_ar),
+            ar_has_ext: Vec::with_capacity(n_ar),
+            ar_ext: Vec::with_capacity(n_ar),
+            el_common: Vec::with_capacity(n_el),
+            el_center: Vec::with_capacity(n_el),
+            el_major: Vec::with_capacity(n_el),
+            el_ratio: Vec::with_capacity(n_el),
+            el_start: Vec::with_capacity(n_el),
+            el_end: Vec::with_capacity(n_el),
+            el_has_ext: Vec::with_capacity(n_el),
+            el_ext: Vec::with_capacity(n_el),
+            pl_common: Vec::with_capacity(n_pl),
+            pl_closed: Vec::with_capacity(n_pl),
+            pl_voffs,
+            pl_verts: Vec::with_capacity(n_pl_verts),
+            lw_common: Vec::with_capacity(n_lw),
+            lw_closed: Vec::with_capacity(n_lw),
+            lw_elev: Vec::with_capacity(n_lw),
+            lw_has_ext: Vec::with_capacity(n_lw),
+            lw_ext: Vec::with_capacity(n_lw),
+            lw_voffs,
+            lw_verts: Vec::with_capacity(n_lw_verts),
+            lw_boffs,
+            lw_bulges: Vec::with_capacity(n_lw_bulges),
+            lw_woffs,
+            lw_widths: Vec::with_capacity(n_lw_widths),
+            sp_common: Vec::with_capacity(n_sp),
+            sp_degree: Vec::with_capacity(n_sp),
+            sp_closed: Vec::with_capacity(n_sp),
+            sp_koffs,
+            sp_knots: Vec::with_capacity(n_sp_knots),
+            sp_cpoffs,
+            sp_cps: Vec::with_capacity(n_sp_cps),
+            sp_woffs,
+            sp_weights: Vec::with_capacity(n_sp_weights),
+            ha_common: Vec::with_capacity(n_ha),
+            ha_pattern_views: Vec::with_capacity(n_ha),
+            ha_solid: Vec::with_capacity(n_ha),
+            ha_angle: Vec::with_capacity(n_ha),
+            ha_scale: Vec::with_capacity(n_ha),
+            ha_elev: Vec::with_capacity(n_ha),
+            ha_has_ext: Vec::with_capacity(n_ha),
+            ha_ext: Vec::with_capacity(n_ha),
+            ha_loop_offs,
+            ha_lv_offs,
+            ha_lverts: Vec::with_capacity(n_ha_lverts),
+            ha_lb_offs,
+            ha_lbulges: Vec::with_capacity(n_ha_lbulges),
+            tx_common: Vec::with_capacity(n_tx),
+            tx_pos: Vec::with_capacity(n_tx),
+            tx_has_align: Vec::with_capacity(n_tx),
+            tx_align: Vec::with_capacity(n_tx),
+            tx_height: Vec::with_capacity(n_tx),
+            tx_rot: Vec::with_capacity(n_tx),
+            tx_views: Vec::with_capacity(n_tx),
+            tx_style: Vec::with_capacity(n_tx),
+            tx_halign: Vec::with_capacity(n_tx),
+            tx_valign: Vec::with_capacity(n_tx),
+            tx_has_ext: Vec::with_capacity(n_tx),
+            tx_ext: Vec::with_capacity(n_tx),
+            mt_common: Vec::with_capacity(n_mt),
+            mt_pos: Vec::with_capacity(n_mt),
+            mt_width: Vec::with_capacity(n_mt),
+            mt_height: Vec::with_capacity(n_mt),
+            mt_rot: Vec::with_capacity(n_mt),
+            mt_views: Vec::with_capacity(n_mt),
+            mt_style: Vec::with_capacity(n_mt),
+            mt_attach: Vec::with_capacity(n_mt),
+            mt_has_ext: Vec::with_capacity(n_mt),
+            mt_ext: Vec::with_capacity(n_mt),
+            bi_common: Vec::with_capacity(n_bi),
+            bi_block_id: Vec::with_capacity(n_bi),
+            bi_pos: Vec::with_capacity(n_bi),
+            bi_scale: Vec::with_capacity(n_bi),
+            bi_rot: Vec::with_capacity(n_bi),
+            bi_rows: Vec::with_capacity(n_bi),
+            bi_cols: Vec::with_capacity(n_bi),
+            bi_row_sp: Vec::with_capacity(n_bi),
+            bi_col_sp: Vec::with_capacity(n_bi),
+            bi_has_ext: Vec::with_capacity(n_bi),
+            bi_ext: Vec::with_capacity(n_bi),
         });
 
-        let mut ha_pat_ids = Vec::new();
-        let mut tx_str_ids = Vec::new();
-        let mut mt_str_ids = Vec::new();
+        let mut ha_pat_ids = Vec::with_capacity(n_ha);
+        let mut tx_str_ids = Vec::with_capacity(n_tx);
+        let mut mt_str_ids = Vec::with_capacity(n_mt);
 
         for ent in slice {
             let common = CadfCommonProps::from_cadf(&ent.common);

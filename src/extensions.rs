@@ -953,10 +953,41 @@ pub fn reconcile_extensions_on_save(
     store: &mut ExtensionStore,
     options: ReconcileOptions,
 ) -> Result<ReconcileReport> {
+    reconcile_extensions_on_save_iter(core_entities.iter(), store, options)
+}
+
+pub(crate) fn reconcile_extensions_on_save_iter<'a>(
+    core_entities: impl Iterator<Item = &'a Entity>,
+    store: &mut ExtensionStore,
+    options: ReconcileOptions,
+) -> Result<ReconcileReport> {
+    if store.records.is_empty() {
+        return Ok(ReconcileReport::default());
+    }
+
+    let mut needed_ids: BTreeSet<EntityId> = BTreeSet::new();
+    for rec in &store.records {
+        match &rec.binding {
+            BindingKind::DocumentScoped => {}
+            BindingKind::EntityAttached { target_id, .. } => {
+                needed_ids.insert(*target_id);
+            }
+            BindingKind::MultiEntityAttached { target_ids, .. } => {
+                for &tid in target_ids {
+                    needed_ids.insert(tid);
+                }
+            }
+        }
+    }
+
     let mut live_fingerprints: BTreeMap<EntityId, u64> = BTreeMap::new();
-    for entity in core_entities {
-        let fp = canonical_geometry_fingerprint(entity);
-        live_fingerprints.insert(entity.common.entity_id, fp);
+    if !needed_ids.is_empty() {
+        for entity in core_entities {
+            if needed_ids.contains(&entity.common.entity_id) {
+                let fp = canonical_geometry_fingerprint(entity);
+                live_fingerprints.insert(entity.common.entity_id, fp);
+            }
+        }
     }
 
     enum RecordAction {

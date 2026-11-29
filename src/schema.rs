@@ -1358,11 +1358,21 @@ pub fn canonical_geometry_fingerprint(entity: &Entity) -> u64 {
 /// - 3D pool (`xs_3d`, `ys_3d`, `zs_3d`) for 3D entities
 /// - Sparse sidecar columns for optional overrides and non-default extrusions
 pub fn encode_tile_entities(entities: &[Entity]) -> Result<Vec<u8>> {
+    encode_tile_entities_borrowed(entities)
+}
+
+pub(crate) fn encode_tile_entity_refs(entities: &[&Entity]) -> Result<Vec<u8>> {
+    encode_tile_entities_borrowed(entities)
+}
+
+fn encode_tile_entities_borrowed<T: core::borrow::Borrow<Entity>>(
+    entities: &[T],
+) -> Result<Vec<u8>> {
     let entity_count = u32::try_from(entities.len())
         .map_err(|_| Error::InvalidData("tile entity count exceeds u32"))?;
 
-    for entity in entities {
-        entity.validate()?;
+    for item in entities {
+        item.borrow().validate()?;
     }
 
     // Collect sparse common overrides and coordinate pools.
@@ -1381,7 +1391,8 @@ pub fn encode_tile_entities(entities: &[Entity]) -> Result<Vec<u8>> {
 
     let mut descriptors: Vec<u8> = Vec::new();
 
-    for (idx, entity) in entities.iter().enumerate() {
+    for (idx, item) in entities.iter().enumerate() {
+        let entity = item.borrow();
         let idx_u32 = idx as u32;
         if let Some(c) = entity.common.color {
             sparse_colors.push((idx_u32, c));
@@ -1604,19 +1615,19 @@ pub fn encode_tile_entities(entities: &[Entity]) -> Result<Vec<u8>> {
 
     // Common dense SoA columns
     for e in entities {
-        out.extend_from_slice(&e.common.entity_id.0.to_le_bytes());
+        out.extend_from_slice(&e.borrow().common.entity_id.0.to_le_bytes());
     }
     for e in entities {
-        out.extend_from_slice(&e.common.draw_order.to_le_bytes());
+        out.extend_from_slice(&e.borrow().common.draw_order.to_le_bytes());
     }
     for e in entities {
-        out.extend_from_slice(&e.common.layer_id.0.to_le_bytes());
+        out.extend_from_slice(&e.borrow().common.layer_id.0.to_le_bytes());
     }
     for e in entities {
-        out.extend_from_slice(&e.common.flags.to_le_bytes());
+        out.extend_from_slice(&e.borrow().common.flags.to_le_bytes());
     }
     for e in entities {
-        out.push(e.geometry.kind().to_u8());
+        out.push(e.borrow().geometry.kind().to_u8());
     }
 
     // Sparse common override sidecars (0 bytes per entity when default ByLayer)

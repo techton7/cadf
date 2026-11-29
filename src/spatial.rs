@@ -10,8 +10,8 @@ use crate::extensions::CustomEntityEnvelope;
 use crate::hash::xxh3_64;
 use crate::limits::{try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget};
 use crate::schema::{
-    decode_tile_entities, encode_tile_entities, floor_f64, max_f64, sqrt_f64, Aabb3, Entity,
-    EntityId,
+    decode_tile_entities, encode_tile_entities, encode_tile_entity_refs, floor_f64, max_f64,
+    sqrt_f64, Aabb3, Entity, EntityId,
 };
 use crate::tables::{
     validate_finite_f64, validate_finite_point3, CoreTables, LayerId, SpaceId, StringPool,
@@ -368,6 +368,22 @@ impl SpatialTile {
         let mut out = Vec::new();
         self.header.encode_into(&mut out)?;
         let body = encode_tile_entities(&self.entities)?;
+        let body_len = u32::try_from(body.len())
+            .map_err(|_| Error::InvalidData("spatial tile body exceeds u32"))?;
+        out.extend_from_slice(&body_len.to_le_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    pub(crate) fn encode_refs(header: &SpatialTileHeader, entities: &[&Entity]) -> Result<Vec<u8>> {
+        if entities.len() != header.entity_count as usize {
+            return Err(Error::InvalidData(
+                "spatial tile header entity_count does not match entities length",
+            ));
+        }
+        let mut out = Vec::new();
+        header.encode_into(&mut out)?;
+        let body = encode_tile_entity_refs(entities)?;
         let body_len = u32::try_from(body.len())
             .map_err(|_| Error::InvalidData("spatial tile body exceeds u32"))?;
         out.extend_from_slice(&body_len.to_le_bytes());
@@ -858,6 +874,202 @@ fn build_combined_tile(
         },
         entities,
         custom_entities,
+    })
+}
+
+pub(crate) struct CombinedSpatialTileRef<'a> {
+    pub(crate) tile_slot: u32,
+    pub(crate) header: SpatialTileHeader,
+    pub(crate) entities: Vec<&'a Entity>,
+}
+
+pub(crate) struct PartitionedSpaceRefs<'a> {
+    pub(crate) oversized: Option<CombinedSpatialTileRef<'a>>,
+    pub(crate) local_tiles: Vec<CombinedSpatialTileRef<'a>>,
+}
+
+impl PartitionedSpaceRefs<'_> {
+    pub(crate) fn build_rtree(&self, base_chunk_id: u64) -> Result<PackedRTree> {
+        let mut leaves = try_vec_with_capacity::<RTreeLeafEntry>(self.local_tiles.len())?;
+        for tile in &self.local_tiles {
+            let chunk_id = base_chunk_id
+                .checked_add(u64::from(tile.tile_slot))
+                .ok_or(Error::InvalidData("rtree chunk_id overflow"))?;
+            leaves.push(RTreeLeafEntry {
+                chunk_id,
+                aabb: tile.header.aabb,
+                layer_summary: tile.header.layer_summary.clone(),
+            });
+        }
+        PackedRTree::build(&leaves)
+    }
+}
+
+enum CombinedItemRef<'a> {
+    Core(&'a Entity),
+    Custom(&'a CustomEntityEnvelope),
+}
+
+impl CombinedItemRef<'_> {
+    const fn draw_order(&self) -> u32 {
+        match self {
+            Self::Core(e) => e.common.draw_order,
+            Self::Custom(c) => c.draw_order,
+        }
+    }
+
+    const fn entity_id(&self) -> EntityId {
+        match self {
+            Self::Core(e) => e.common.entity_id,
+            Self::Custom(c) => c.entity_id,
+        }
+    }
+
+    const fn layer_id(&self) -> LayerId {
+        match self {
+            Self::Core(e) => e.common.layer_id,
+            Self::Custom(c) => c.layer_id,
+        }
+    }
+}
+
+pub(crate) fn partition_space_refs_with_context<'a>(
+    space_id: SpaceId,
+    entities: &'a [Entity],
+    custom_entities: &'a [CustomEntityEnvelope],
+    tables: &CoreTables,
+    strings: &StringPool,
+    config: &PartitionConfig,
+) -> Result<PartitionedSpaceRefs<'a>> {
+    validate_partition_config(config)?;
+
+    let matching_custom_count = custom_entities
+        .iter()
+        .filter(|env| env.space_id == space_id)
+        .count();
+
+    let total_len =
+        entities
+            .len()
+            .checked_add(matching_custom_count)
+            .ok_or(Error::OutOfMemory {
+                requested: usize::MAX,
+            })?;
+    if total_len == 0 {
+        return Ok(PartitionedSpaceRefs {
+            oversized: None,
+            local_tiles: Vec::new(),
+        });
+    }
+
+    let mut items = try_vec_with_capacity::<(CombinedItemRef<'a>, Aabb3, f64)>(total_len)?;
+    let mut diagonals = try_vec_with_capacity::<f64>(total_len)?;
+
+    for entity in entities {
+        let aabb = entity.aabb_with_context(tables, strings)?;
+        let diag = aabb.diagonal();
+        validate_finite_f64(diag, "entity.aabb.diagonal")?;
+        diagonals.push(diag);
+        items.push((CombinedItemRef::Core(entity), aabb, diag));
+    }
+    for env in custom_entities
+        .iter()
+        .filter(|env| env.space_id == space_id)
+    {
+        env.validate()?;
+        let aabb = env.aabb;
+        let diag = aabb.diagonal();
+        validate_finite_f64(diag, "custom_entity.aabb.diagonal")?;
+        diagonals.push(diag);
+        items.push((CombinedItemRef::Custom(env), aabb, diag));
+    }
+
+    let tile_extent = compute_tile_extent(&items, &mut diagonals, config);
+    let oversized_threshold = config.oversized_diagonal_multiplier * tile_extent;
+
+    let mut oversized_items: Vec<(CombinedItemRef<'a>, Aabb3)> = Vec::new();
+    let mut local_items: Vec<(CombinedItemRef<'a>, Aabb3)> = Vec::new();
+
+    for (item, aabb, diag) in items {
+        if oversized_threshold > 0.0 && diag > oversized_threshold {
+            oversized_items.push((item, aabb));
+        } else {
+            local_items.push((item, aabb));
+        }
+    }
+
+    let oversized = if oversized_items.is_empty() {
+        None
+    } else {
+        Some(build_combined_tile_ref(
+            space_id,
+            SpatialTier::Oversized,
+            0,
+            oversized_items,
+        )?)
+    };
+
+    let mut local_tiles = Vec::new();
+    if !local_items.is_empty() {
+        let cell_size = resolve_stable_cell_size(tile_extent, config);
+        let buckets = bucket_local_items(
+            local_items,
+            cell_size,
+            config,
+            |item: &CombinedItemRef<'a>| item.entity_id(),
+        )?;
+        for (tile_slot, batch) in buckets {
+            local_tiles.push(build_combined_tile_ref(
+                space_id,
+                SpatialTier::LocalHilbert,
+                tile_slot,
+                batch,
+            )?);
+        }
+    }
+
+    Ok(PartitionedSpaceRefs {
+        oversized,
+        local_tiles,
+    })
+}
+
+fn build_combined_tile_ref<'a>(
+    space_id: SpaceId,
+    tier: SpatialTier,
+    tile_slot: u32,
+    mut items: Vec<(CombinedItemRef<'a>, Aabb3)>,
+) -> Result<CombinedSpatialTileRef<'a>> {
+    items.sort_unstable_by_key(|(item, _)| (item.draw_order(), item.entity_id()));
+
+    let mut aabb = items[0].1;
+    let mut layer_summary = LayerSummary::empty();
+    let mut entities = try_vec_with_capacity::<&'a Entity>(items.len())?;
+
+    for (item, item_aabb) in items {
+        aabb = aabb.union(&item_aabb);
+        layer_summary.insert(item.layer_id());
+        if let CombinedItemRef::Core(e) = item {
+            entities.push(e);
+        }
+    }
+
+    let rtc_origin = aabb.centroid();
+    validate_finite_point3(rtc_origin, "spatial_tile.rtc_origin")?;
+    let entity_count = u32::try_from(entities.len())
+        .map_err(|_| Error::InvalidData("tile entity count exceeds u32"))?;
+
+    Ok(CombinedSpatialTileRef {
+        tile_slot,
+        header: SpatialTileHeader {
+            space_id,
+            tier,
+            entity_count,
+            aabb,
+            rtc_origin,
+            layer_summary,
+        },
+        entities,
     })
 }
 

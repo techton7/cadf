@@ -604,7 +604,9 @@ std::vector<AcDbObjectId> collect_ordered_entities(AcDbBlockTableRecord* btr) {
         sort_tbl.acquire(raw_sort);
         AcDbObjectIdArray sorted_ids;
         if (sort_tbl->getFullDrawOrder(sorted_ids) == Acad::eOk) {
-            result.reserve(static_cast<std::size_t>(sorted_ids.length()));
+            const std::size_t n = static_cast<std::size_t>(sorted_ids.length());
+            result.reserve(n);
+            seen.reserve(n);
             for (int i = 0; i < sorted_ids.length(); ++i) {
                 const AcDbObjectId& id = sorted_ids[i];
                 if (!id.isNull() && seen.insert(id).second) {
@@ -641,7 +643,10 @@ bool export_space_entities(CadfDoc* doc,
         return true;
     }
 
-    // Per-kind SoA accumulators.
+    tables.used_entity_ids.reserve(tables.used_entity_ids.size() + ordered_oids.size());
+
+    // Per-kind SoA accumulators (flushed in bounded 16384-entity chunks to cap peak RSS).
+    static constexpr std::size_t kExportFlushChunkSize = 16384;
     std::vector<CadfCommonProps> pt_cp;
     std::vector<std::array<double, 3>> pt_pos;
 
@@ -718,8 +723,342 @@ bool export_space_entities(CadfDoc* doc,
     std::vector<std::uint16_t> bi_rows, bi_cols;
     std::vector<std::uint8_t> bi_has_ext;
 
+    const bool need_draw_order_call = (cadf_doc_custom_entity_count(doc) > 0);
     std::vector<std::uint64_t> space_draw_order;
+    if (need_draw_order_call) {
+        space_draw_order.reserve(ordered_oids.size());
+    }
     std::uint32_t draw_idx = 0;
+    std::size_t buffered_entities = 0;
+
+    auto to_bool_vec = [](const std::vector<std::uint8_t>& src) {
+        static_assert(sizeof(bool) == sizeof(std::uint8_t));
+        return reinterpret_cast<const bool*>(src.data());
+    };
+
+    auto flush_soa_batches = [&]() -> bool {
+        if (!pt_cp.empty()) {
+            CadfPointBatch b{};
+            b.count = pt_cp.size();
+            b.common = pt_cp.data();
+            b.positions = reinterpret_cast<const double(*)[3]>(pt_pos.data());
+            if (cadf_doc_push_points(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_points");
+                return false;
+            }
+            pt_cp.clear();
+            pt_pos.clear();
+        }
+        if (!ln_cp.empty()) {
+            CadfLineBatch b{};
+            b.count = ln_cp.size();
+            b.common = ln_cp.data();
+            b.starts = reinterpret_cast<const double(*)[3]>(ln_s.data());
+            b.ends = reinterpret_cast<const double(*)[3]>(ln_e.data());
+            if (cadf_doc_push_lines(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_lines");
+                return false;
+            }
+            ln_cp.clear();
+            ln_s.clear();
+            ln_e.clear();
+        }
+        if (!cir_cp.empty()) {
+            CadfCircleBatch b{};
+            b.count = cir_cp.size();
+            b.common = cir_cp.data();
+            b.centers = reinterpret_cast<const double(*)[3]>(cir_c.data());
+            b.radii = cir_r.data();
+            b.has_extrusion = to_bool_vec(cir_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(cir_ext.data());
+            if (cadf_doc_push_circles(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_circles");
+                return false;
+            }
+            cir_cp.clear();
+            cir_c.clear();
+            cir_r.clear();
+            cir_has_ext.clear();
+            cir_ext.clear();
+        }
+        if (!arc_cp.empty()) {
+            CadfArcBatch b{};
+            b.count = arc_cp.size();
+            b.common = arc_cp.data();
+            b.centers = reinterpret_cast<const double(*)[3]>(arc_c.data());
+            b.radii = arc_r.data();
+            b.start_angles = arc_sa.data();
+            b.end_angles = arc_ea.data();
+            b.has_extrusion = to_bool_vec(arc_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(arc_ext.data());
+            if (cadf_doc_push_arcs(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_arcs");
+                return false;
+            }
+            arc_cp.clear();
+            arc_c.clear();
+            arc_r.clear();
+            arc_sa.clear();
+            arc_ea.clear();
+            arc_has_ext.clear();
+            arc_ext.clear();
+        }
+        if (!ell_cp.empty()) {
+            CadfEllipseBatch b{};
+            b.count = ell_cp.size();
+            b.common = ell_cp.data();
+            b.centers = reinterpret_cast<const double(*)[3]>(ell_c.data());
+            b.major_axes = reinterpret_cast<const double(*)[3]>(ell_maj.data());
+            b.minor_ratios = ell_ratio.data();
+            b.start_params = ell_sp.data();
+            b.end_params = ell_ep.data();
+            b.has_extrusion = to_bool_vec(ell_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(ell_ext.data());
+            if (cadf_doc_push_ellipses(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_ellipses");
+                return false;
+            }
+            ell_cp.clear();
+            ell_c.clear();
+            ell_maj.clear();
+            ell_ratio.clear();
+            ell_sp.clear();
+            ell_ep.clear();
+            ell_has_ext.clear();
+            ell_ext.clear();
+        }
+        if (!p3_cp.empty()) {
+            CadfPolyline3dBatch b{};
+            b.count = p3_cp.size();
+            b.common = p3_cp.data();
+            b.closed = to_bool_vec(p3_closed);
+            b.vertex_offsets = p3_voff.data();
+            b.vertices = p3_verts.empty()
+                             ? nullptr
+                             : reinterpret_cast<const double(*)[3]>(p3_verts.data());
+            b.vertices_len = p3_verts.size();
+            if (cadf_doc_push_polylines(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_polylines");
+                return false;
+            }
+            p3_cp.clear();
+            p3_closed.clear();
+            p3_voff.assign(1, 0);
+            p3_verts.clear();
+        }
+        if (!lw_cp.empty()) {
+            CadfLwPolylineBatch b{};
+            b.count = lw_cp.size();
+            b.common = lw_cp.data();
+            b.closed = to_bool_vec(lw_closed);
+            b.elevations = lw_elev.data();
+            b.has_extrusion = to_bool_vec(lw_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(lw_ext.data());
+            b.vertex_offsets = lw_voff.data();
+            b.vertices = lw_verts.empty()
+                             ? nullptr
+                             : reinterpret_cast<const double(*)[2]>(lw_verts.data());
+            b.vertices_len = lw_verts.size();
+            b.bulge_offsets = lw_bulges.empty() ? nullptr : lw_boff.data();
+            b.bulges = lw_bulges.empty() ? nullptr : lw_bulges.data();
+            b.bulges_len = lw_bulges.size();
+            b.width_offsets = lw_widths.empty() ? nullptr : lw_woff.data();
+            b.widths = lw_widths.empty() ? nullptr : lw_widths.data();
+            b.widths_len = lw_widths.size();
+            if (cadf_doc_push_lwpolylines(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_lwpolylines");
+                return false;
+            }
+            lw_cp.clear();
+            lw_closed.clear();
+            lw_elev.clear();
+            lw_has_ext.clear();
+            lw_ext.clear();
+            lw_voff.assign(1, 0);
+            lw_boff.assign(1, 0);
+            lw_woff.assign(1, 0);
+            lw_verts.clear();
+            lw_bulges.clear();
+            lw_widths.clear();
+        }
+        if (!sp_cp.empty()) {
+            CadfSplineBatch b{};
+            b.count = sp_cp.size();
+            b.common = sp_cp.data();
+            b.degrees = sp_deg.data();
+            b.closed = to_bool_vec(sp_closed);
+            b.knot_offsets = sp_koff.data();
+            b.knots = sp_knots.empty() ? nullptr : sp_knots.data();
+            b.knots_len = sp_knots.size();
+            b.control_point_offsets = sp_coff.data();
+            b.control_points = sp_cpts.empty()
+                                   ? nullptr
+                                   : reinterpret_cast<const double(*)[3]>(sp_cpts.data());
+            b.control_points_len = sp_cpts.size();
+            b.weight_offsets = sp_weights.empty() ? nullptr : sp_woff.data();
+            b.weights = sp_weights.empty() ? nullptr : sp_weights.data();
+            b.weights_len = sp_weights.size();
+            if (cadf_doc_push_splines(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_splines");
+                return false;
+            }
+            sp_cp.clear();
+            sp_deg.clear();
+            sp_closed.clear();
+            sp_koff.assign(1, 0);
+            sp_coff.assign(1, 0);
+            sp_woff.assign(1, 0);
+            sp_knots.clear();
+            sp_cpts.clear();
+            sp_weights.clear();
+        }
+        if (!ha_cp.empty()) {
+            std::vector<CadfStrView> pat_views;
+            pat_views.reserve(ha_pat_strs.size());
+            for (const auto& s : ha_pat_strs) {
+                pat_views.push_back(cadf_sv(s));
+            }
+            CadfHatchBatch b{};
+            b.count = ha_cp.size();
+            b.common = ha_cp.data();
+            b.pattern_names = pat_views.data();
+            b.solid = to_bool_vec(ha_solid);
+            b.angles = ha_ang.data();
+            b.scales = ha_scale.data();
+            b.elevations = ha_elev.data();
+            b.has_extrusion = to_bool_vec(ha_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(ha_ext.data());
+            b.loop_offsets = ha_loff.data();
+            b.total_loops = ha_lvoff.size() - 1;
+            b.loop_vertex_offsets = ha_lvoff.data();
+            b.loop_vertices = ha_lverts.empty()
+                                  ? nullptr
+                                  : reinterpret_cast<const double(*)[2]>(ha_lverts.data());
+            b.loop_vertices_len = ha_lverts.size();
+            b.loop_bulge_offsets = ha_lbulges.empty() ? nullptr : ha_lboff.data();
+            b.loop_bulges = ha_lbulges.empty() ? nullptr : ha_lbulges.data();
+            b.loop_bulges_len = ha_lbulges.size();
+            if (cadf_doc_push_hatches(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_hatches");
+                return false;
+            }
+            ha_cp.clear();
+            ha_pat_strs.clear();
+            ha_solid.clear();
+            ha_ang.clear();
+            ha_scale.clear();
+            ha_elev.clear();
+            ha_has_ext.clear();
+            ha_ext.clear();
+            ha_loff.assign(1, 0);
+            ha_lvoff.assign(1, 0);
+            ha_lboff.assign(1, 0);
+            ha_lverts.clear();
+            ha_lbulges.clear();
+        }
+        if (!tx_cp.empty()) {
+            std::vector<CadfStrView> txt_views;
+            txt_views.reserve(tx_strs.size());
+            for (const auto& s : tx_strs) {
+                txt_views.push_back(cadf_sv(s));
+            }
+            CadfTextBatch b{};
+            b.count = tx_cp.size();
+            b.common = tx_cp.data();
+            b.positions = reinterpret_cast<const double(*)[3]>(tx_pos.data());
+            b.has_align_point = to_bool_vec(tx_has_apos);
+            b.align_points = reinterpret_cast<const double(*)[3]>(tx_apos.data());
+            b.heights = tx_h.data();
+            b.rotations = tx_rot.data();
+            b.texts = txt_views.data();
+            b.style_ids = tx_sids.data();
+            b.h_aligns = tx_ha.data();
+            b.v_aligns = tx_va.data();
+            b.has_extrusion = to_bool_vec(tx_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(tx_ext.data());
+            if (cadf_doc_push_texts(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_texts");
+                return false;
+            }
+            tx_cp.clear();
+            tx_pos.clear();
+            tx_has_apos.clear();
+            tx_apos.clear();
+            tx_h.clear();
+            tx_rot.clear();
+            tx_strs.clear();
+            tx_sids.clear();
+            tx_ha.clear();
+            tx_va.clear();
+            tx_has_ext.clear();
+            tx_ext.clear();
+        }
+        if (!mt_cp.empty()) {
+            std::vector<CadfStrView> mt_views;
+            mt_views.reserve(mt_strs.size());
+            for (const auto& s : mt_strs) {
+                mt_views.push_back(cadf_sv(s));
+            }
+            CadfMTextBatch b{};
+            b.count = mt_cp.size();
+            b.common = mt_cp.data();
+            b.positions = reinterpret_cast<const double(*)[3]>(mt_pos.data());
+            b.widths = mt_w.data();
+            b.heights = mt_h.data();
+            b.rotations = mt_rot.data();
+            b.texts = mt_views.data();
+            b.style_ids = mt_sids.data();
+            b.attachments = mt_att.data();
+            b.has_extrusion = to_bool_vec(mt_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(mt_ext.data());
+            if (cadf_doc_push_mtexts(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_mtexts");
+                return false;
+            }
+            mt_cp.clear();
+            mt_pos.clear();
+            mt_w.clear();
+            mt_h.clear();
+            mt_rot.clear();
+            mt_strs.clear();
+            mt_sids.clear();
+            mt_att.clear();
+            mt_has_ext.clear();
+            mt_ext.clear();
+        }
+        if (!bi_cp.empty()) {
+            CadfBlockInsertBatch b{};
+            b.count = bi_cp.size();
+            b.common = bi_cp.data();
+            b.block_ids = bi_bids.data();
+            b.positions = reinterpret_cast<const double(*)[3]>(bi_pos.data());
+            b.scales = reinterpret_cast<const double(*)[3]>(bi_sc.data());
+            b.rotations = bi_rot.data();
+            b.rows = bi_rows.data();
+            b.cols = bi_cols.data();
+            b.row_spacings = bi_rsp.data();
+            b.col_spacings = bi_csp.data();
+            b.has_extrusion = to_bool_vec(bi_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(bi_ext.data());
+            if (cadf_doc_push_block_inserts(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_block_inserts");
+                return false;
+            }
+            bi_cp.clear();
+            bi_bids.clear();
+            bi_pos.clear();
+            bi_sc.clear();
+            bi_rot.clear();
+            bi_rows.clear();
+            bi_cols.clear();
+            bi_rsp.clear();
+            bi_csp.clear();
+            bi_has_ext.clear();
+            bi_ext.clear();
+        }
+        buffered_entities = 0;
+        return true;
+    };
 
     for (const AcDbObjectId& oid : ordered_oids) {
         AcDbObjectPointer<AcDbEntity> ent(oid, AcDb::kForRead);
@@ -1085,244 +1424,26 @@ bool export_space_entities(CadfDoc* doc,
         }
 
         if (handled) {
-            space_draw_order.push_back(eid);
+            if (need_draw_order_call) {
+                space_draw_order.push_back(eid);
+            }
             ++draw_idx;
+            ++buffered_entities;
+            if (buffered_entities >= kExportFlushChunkSize) {
+                if (!flush_soa_batches()) {
+                    return false;
+                }
+            }
         }
     }
 
-    auto to_bool_vec = [](const std::vector<std::uint8_t>& src) {
-        std::vector<bool> dummy;
-        (void)dummy;
-        static_assert(sizeof(bool) == sizeof(std::uint8_t));
-        return reinterpret_cast<const bool*>(src.data());
-    };
-
-    if (!pt_cp.empty()) {
-        CadfPointBatch b{};
-        b.count = pt_cp.size();
-        b.common = pt_cp.data();
-        b.positions = reinterpret_cast<const double(*)[3]>(pt_pos.data());
-        if (cadf_doc_push_points(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_points");
-            return false;
-        }
-    }
-    if (!ln_cp.empty()) {
-        CadfLineBatch b{};
-        b.count = ln_cp.size();
-        b.common = ln_cp.data();
-        b.starts = reinterpret_cast<const double(*)[3]>(ln_s.data());
-        b.ends = reinterpret_cast<const double(*)[3]>(ln_e.data());
-        if (cadf_doc_push_lines(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_lines");
-            return false;
-        }
-    }
-    if (!cir_cp.empty()) {
-        CadfCircleBatch b{};
-        b.count = cir_cp.size();
-        b.common = cir_cp.data();
-        b.centers = reinterpret_cast<const double(*)[3]>(cir_c.data());
-        b.radii = cir_r.data();
-        b.has_extrusion = to_bool_vec(cir_has_ext);
-        b.extrusions = reinterpret_cast<const double(*)[3]>(cir_ext.data());
-        if (cadf_doc_push_circles(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_circles");
-            return false;
-        }
-    }
-    if (!arc_cp.empty()) {
-        CadfArcBatch b{};
-        b.count = arc_cp.size();
-        b.common = arc_cp.data();
-        b.centers = reinterpret_cast<const double(*)[3]>(arc_c.data());
-        b.radii = arc_r.data();
-        b.start_angles = arc_sa.data();
-        b.end_angles = arc_ea.data();
-        b.has_extrusion = to_bool_vec(arc_has_ext);
-        b.extrusions = reinterpret_cast<const double(*)[3]>(arc_ext.data());
-        if (cadf_doc_push_arcs(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_arcs");
-            return false;
-        }
-    }
-    if (!ell_cp.empty()) {
-        CadfEllipseBatch b{};
-        b.count = ell_cp.size();
-        b.common = ell_cp.data();
-        b.centers = reinterpret_cast<const double(*)[3]>(ell_c.data());
-        b.major_axes = reinterpret_cast<const double(*)[3]>(ell_maj.data());
-        b.minor_ratios = ell_ratio.data();
-        b.start_params = ell_sp.data();
-        b.end_params = ell_ep.data();
-        b.has_extrusion = to_bool_vec(ell_has_ext);
-        b.extrusions = reinterpret_cast<const double(*)[3]>(ell_ext.data());
-        if (cadf_doc_push_ellipses(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_ellipses");
-            return false;
-        }
-    }
-    if (!p3_cp.empty()) {
-        CadfPolyline3dBatch b{};
-        b.count = p3_cp.size();
-        b.common = p3_cp.data();
-        b.closed = to_bool_vec(p3_closed);
-        b.vertex_offsets = p3_voff.data();
-        b.vertices = p3_verts.empty()
-                         ? nullptr
-                         : reinterpret_cast<const double(*)[3]>(p3_verts.data());
-        b.vertices_len = p3_verts.size();
-        if (cadf_doc_push_polylines(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_polylines");
-            return false;
-        }
-    }
-    if (!lw_cp.empty()) {
-        CadfLwPolylineBatch b{};
-        b.count = lw_cp.size();
-        b.common = lw_cp.data();
-        b.closed = to_bool_vec(lw_closed);
-        b.elevations = lw_elev.data();
-        b.has_extrusion = to_bool_vec(lw_has_ext);
-        b.extrusions = reinterpret_cast<const double(*)[3]>(lw_ext.data());
-        b.vertex_offsets = lw_voff.data();
-        b.vertices = lw_verts.empty()
-                         ? nullptr
-                         : reinterpret_cast<const double(*)[2]>(lw_verts.data());
-        b.vertices_len = lw_verts.size();
-        b.bulge_offsets = lw_bulges.empty() ? nullptr : lw_boff.data();
-        b.bulges = lw_bulges.empty() ? nullptr : lw_bulges.data();
-        b.bulges_len = lw_bulges.size();
-        b.width_offsets = lw_widths.empty() ? nullptr : lw_woff.data();
-        b.widths = lw_widths.empty() ? nullptr : lw_widths.data();
-        b.widths_len = lw_widths.size();
-        if (cadf_doc_push_lwpolylines(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_lwpolylines");
-            return false;
-        }
-    }
-    if (!sp_cp.empty()) {
-        CadfSplineBatch b{};
-        b.count = sp_cp.size();
-        b.common = sp_cp.data();
-        b.degrees = sp_deg.data();
-        b.closed = to_bool_vec(sp_closed);
-        b.knot_offsets = sp_koff.data();
-        b.knots = sp_knots.empty() ? nullptr : sp_knots.data();
-        b.knots_len = sp_knots.size();
-        b.control_point_offsets = sp_coff.data();
-        b.control_points = sp_cpts.empty()
-                               ? nullptr
-                               : reinterpret_cast<const double(*)[3]>(sp_cpts.data());
-        b.control_points_len = sp_cpts.size();
-        b.weight_offsets = sp_weights.empty() ? nullptr : sp_woff.data();
-        b.weights = sp_weights.empty() ? nullptr : sp_weights.data();
-        b.weights_len = sp_weights.size();
-        if (cadf_doc_push_splines(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_splines");
-            return false;
-        }
-    }
-    if (!ha_cp.empty()) {
-        std::vector<CadfStrView> pat_views;
-        pat_views.reserve(ha_pat_strs.size());
-        for (const auto& s : ha_pat_strs) {
-            pat_views.push_back(cadf_sv(s));
-        }
-        CadfHatchBatch b{};
-        b.count = ha_cp.size();
-        b.common = ha_cp.data();
-        b.pattern_names = pat_views.data();
-        b.solid = to_bool_vec(ha_solid);
-        b.angles = ha_ang.data();
-        b.scales = ha_scale.data();
-        b.elevations = ha_elev.data();
-        b.has_extrusion = to_bool_vec(ha_has_ext);
-        b.extrusions = reinterpret_cast<const double(*)[3]>(ha_ext.data());
-        b.loop_offsets = ha_loff.data();
-        b.total_loops = ha_lvoff.size() - 1;
-        b.loop_vertex_offsets = ha_lvoff.data();
-        b.loop_vertices = ha_lverts.empty()
-                              ? nullptr
-                              : reinterpret_cast<const double(*)[2]>(ha_lverts.data());
-        b.loop_vertices_len = ha_lverts.size();
-        b.loop_bulge_offsets = ha_lbulges.empty() ? nullptr : ha_lboff.data();
-        b.loop_bulges = ha_lbulges.empty() ? nullptr : ha_lbulges.data();
-        b.loop_bulges_len = ha_lbulges.size();
-        if (cadf_doc_push_hatches(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_hatches");
-            return false;
-        }
-    }
-    if (!tx_cp.empty()) {
-        std::vector<CadfStrView> txt_views;
-        txt_views.reserve(tx_strs.size());
-        for (const auto& s : tx_strs) {
-            txt_views.push_back(cadf_sv(s));
-        }
-        CadfTextBatch b{};
-        b.count = tx_cp.size();
-        b.common = tx_cp.data();
-        b.positions = reinterpret_cast<const double(*)[3]>(tx_pos.data());
-        b.has_align_point = to_bool_vec(tx_has_apos);
-        b.align_points = reinterpret_cast<const double(*)[3]>(tx_apos.data());
-        b.heights = tx_h.data();
-        b.rotations = tx_rot.data();
-        b.texts = txt_views.data();
-        b.style_ids = tx_sids.data();
-        b.h_aligns = tx_ha.data();
-        b.v_aligns = tx_va.data();
-        b.has_extrusion = to_bool_vec(tx_has_ext);
-        b.extrusions = reinterpret_cast<const double(*)[3]>(tx_ext.data());
-        if (cadf_doc_push_texts(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_texts");
-            return false;
-        }
-    }
-    if (!mt_cp.empty()) {
-        std::vector<CadfStrView> mt_views;
-        mt_views.reserve(mt_strs.size());
-        for (const auto& s : mt_strs) {
-            mt_views.push_back(cadf_sv(s));
-        }
-        CadfMTextBatch b{};
-        b.count = mt_cp.size();
-        b.common = mt_cp.data();
-        b.positions = reinterpret_cast<const double(*)[3]>(mt_pos.data());
-        b.widths = mt_w.data();
-        b.heights = mt_h.data();
-        b.rotations = mt_rot.data();
-        b.texts = mt_views.data();
-        b.style_ids = mt_sids.data();
-        b.attachments = mt_att.data();
-        b.has_extrusion = to_bool_vec(mt_has_ext);
-        b.extrusions = reinterpret_cast<const double(*)[3]>(mt_ext.data());
-        if (cadf_doc_push_mtexts(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_mtexts");
-            return false;
-        }
-    }
-    if (!bi_cp.empty()) {
-        CadfBlockInsertBatch b{};
-        b.count = bi_cp.size();
-        b.common = bi_cp.data();
-        b.block_ids = bi_bids.data();
-        b.positions = reinterpret_cast<const double(*)[3]>(bi_pos.data());
-        b.scales = reinterpret_cast<const double(*)[3]>(bi_sc.data());
-        b.rotations = bi_rot.data();
-        b.rows = bi_rows.data();
-        b.cols = bi_cols.data();
-        b.row_spacings = bi_rsp.data();
-        b.col_spacings = bi_csp.data();
-        b.has_extrusion = to_bool_vec(bi_has_ext);
-        b.extrusions = reinterpret_cast<const double(*)[3]>(bi_ext.data());
-        if (cadf_doc_push_block_inserts(doc, job.space_id, &b) != CADF_OK) {
-            err = last_ffi_err("cadf_doc_push_block_inserts");
+    if (buffered_entities > 0) {
+        if (!flush_soa_batches()) {
             return false;
         }
     }
 
-    if (!space_draw_order.empty()) {
+    if (need_draw_order_call && !space_draw_order.empty()) {
         if (cadf_doc_set_space_draw_order(
                 doc, job.space_id, space_draw_order.data(), space_draw_order.size()) != CADF_OK) {
             err = last_ffi_err("cadf_doc_set_space_draw_order");
