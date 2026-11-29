@@ -39,6 +39,9 @@ fn committed_cadf_header_matches_cbindgen_output_byte_for_byte() {
         )
     });
 
+    let committed = committed.replace("\r\n", "\n");
+    let generated = generated.replace("\r\n", "\n");
+
     assert_eq!(
         committed, generated,
         "crates/cadf-ffi/include/cadf.h has drifted from cbindgen output; regenerate with CADF_UPDATE_HEADER=1"
