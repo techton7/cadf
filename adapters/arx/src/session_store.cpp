@@ -47,18 +47,6 @@ void SessionStore::clear() {
     sessions_.clear();
 }
 
-CadfDocSession* SessionStore::find(AcDbDatabase* db) {
-    if (db == nullptr) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = sessions_.find(db);
-    if (it == sessions_.end()) {
-        return nullptr;
-    }
-    return &it->second;
-}
-
 bool SessionStore::is_bound(AcDbDatabase* db) const {
     if (db == nullptr) {
         return false;

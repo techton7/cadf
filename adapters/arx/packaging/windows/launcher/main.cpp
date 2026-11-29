@@ -19,14 +19,29 @@ enum class HostKind {
     BricsCAD,
 };
 
+bool has_control_chars(const std::wstring& s) {
+    for (wchar_t c : s) {
+        if (c < 0x20 || c == 0x7F) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::wstring escape_lisp_path(const std::wstring& raw) {
     std::wstring out;
     out.reserve(raw.size() + 16);
     for (wchar_t c : raw) {
-        if (c == L'\\' || c == L'"') {
-            out.push_back(L'\\');
+        if (c == L'\n') {
+            out += L"\\n";
+        } else if (c == L'\r') {
+            out += L"\\r";
+        } else {
+            if (c == L'\\' || c == L'"') {
+                out.push_back(L'\\');
+            }
+            out.push_back(c);
         }
-        out.push_back(c);
     }
     return out;
 }
@@ -132,6 +147,19 @@ std::wstring query_reg_string(HKEY root, const wchar_t* subkey, const wchar_t* v
     while (!buf.empty() && buf.back() == L'\0') {
         buf.pop_back();
     }
+    if (type == REG_EXPAND_SZ && !buf.empty()) {
+        DWORD expanded_len = ExpandEnvironmentStringsW(buf.c_str(), nullptr, 0);
+        if (expanded_len > 0) {
+            std::wstring expanded(expanded_len, L'\0');
+            DWORD written = ExpandEnvironmentStringsW(buf.c_str(), expanded.data(), expanded_len);
+            if (written > 0 && written <= expanded_len) {
+                while (!expanded.empty() && expanded.back() == L'\0') {
+                    expanded.pop_back();
+                }
+                return expanded;
+            }
+        }
+    }
     return buf;
 }
 
@@ -214,13 +242,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     LocalFree(argv);
 
-    if (file_path.empty()) {
+    if (file_path.empty() || has_control_chars(file_path)) {
         return 2;
     }
 
     wchar_t full_path[32768] = {};
     DWORD full_len = GetFullPathNameW(file_path.c_str(), 32768, full_path, nullptr);
     std::wstring resolved = (full_len > 0 && full_len < 32768) ? std::wstring(full_path) : file_path;
+    if (has_control_chars(resolved)) {
+        return 2;
+    }
 
     // Use trailing \r for BricsCAD SendCommand compatibility.
     const std::wstring lisp_cmd = L"(cadf-open-new \"" + escape_lisp_path(resolved) + L"\")";

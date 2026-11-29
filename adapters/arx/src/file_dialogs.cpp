@@ -63,6 +63,9 @@ bool prompt_save_cadf_path(const std::string& default_path_utf8, std::string& ou
     if (get_filedia() == 1) {
         const auto default_w = utf8_to_achar(default_path_utf8);
         resbuf* result = acutNewRb(RTSTR);
+        if (result == nullptr) {
+            return false;
+        }
         const int rc = acedGetFileD(
             ACRX_T("Save CADF File"),
             default_w.c_str(),

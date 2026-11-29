@@ -27,7 +27,6 @@ public:
     void erase(AcDbDatabase* db);
     void clear();
 
-    CadfDocSession* find(AcDbDatabase* db);
     bool is_bound(AcDbDatabase* db) const;
     std::string bound_path(AcDbDatabase* db) const;
 

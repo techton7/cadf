@@ -18,14 +18,40 @@ enum class HostKind {
     BricsCAD,
 };
 
+bool has_control_chars(const std::string& s) {
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == 0x7F) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool nsstring_has_control_chars(NSString* s) {
+    const NSUInteger len = s.length;
+    for (NSUInteger i = 0; i < len; ++i) {
+        const unichar c = [s characterAtIndex:i];
+        if (c < 0x20 || c == 0x7F) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string escape_lisp_path(const std::string& raw) {
     std::string out;
     out.reserve(raw.size() + 8);
     for (char c : raw) {
-        if (c == '\\' || c == '"') {
-            out.push_back('\\');
+        if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else {
+            if (c == '\\' || c == '"') {
+                out.push_back('\\');
+            }
+            out.push_back(c);
         }
-        out.push_back(c);
     }
     return out;
 }
@@ -34,10 +60,16 @@ std::string escape_applescript_string(const std::string& raw) {
     std::string out;
     out.reserve(raw.size() + 16);
     for (char c : raw) {
-        if (c == '\\' || c == '"') {
-            out.push_back('\\');
+        if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else {
+            if (c == '\\' || c == '"') {
+                out.push_back('\\');
+            }
+            out.push_back(c);
         }
-        out.push_back(c);
     }
     return out;
 }
@@ -137,14 +169,35 @@ bool dispatch_file(HostKind requested_host, NSString* file_path) {
     if (file_path.length == 0) {
         return false;
     }
+    if (nsstring_has_control_chars(file_path)) {
+        NSLog(@"cadf_launcher: rejecting file path containing control characters");
+        std::fprintf(stderr, "cadf_launcher: rejecting file path containing control characters\n");
+        return false;
+    }
 
     NSString* abs_path = [[NSURL fileURLWithPath:file_path] URLByStandardizingPath].path;
     if (abs_path.length == 0) {
         abs_path = file_path;
     }
+    if (nsstring_has_control_chars(abs_path)) {
+        NSLog(@"cadf_launcher: rejecting standardized path containing control characters");
+        std::fprintf(stderr, "cadf_launcher: rejecting standardized path containing control characters\n");
+        return false;
+    }
+
+    const char* abs_cstr = abs_path.UTF8String;
+    if (abs_cstr == nullptr) {
+        return false;
+    }
+    const std::string abs_utf8(abs_cstr);
+    if (has_control_chars(abs_utf8)) {
+        NSLog(@"cadf_launcher: rejecting UTF-8 path containing control characters");
+        std::fprintf(stderr, "cadf_launcher: rejecting UTF-8 path containing control characters\n");
+        return false;
+    }
 
     const HostKind host = resolve_host(requested_host);
-    const std::string escaped = escape_lisp_path(abs_path.UTF8String);
+    const std::string escaped = escape_lisp_path(abs_utf8);
     const std::string lisp_cmd = "(cadf-open-new \"" + escaped + "\")";
 
     NSRunningApplication* running = find_running_host(host);

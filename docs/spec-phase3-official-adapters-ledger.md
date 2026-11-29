@@ -9,7 +9,7 @@
   - `P3-S4` — `01M8KXTYNTHZ6CW7276Z97GRX5` (`01M8KXTYNT`, `phase-2`, depends on `P3-S3`): 4-Host Live Lifecycle, 50k and 100k Benchmarks, Multi-Version SDK Matrix, and Package Verification
   - `P3-S5` — `01M8KXTYP3S6XH58V2PG7DJTRB` (`01M8KXTYP`, `phase-2`, depends on `P3-S4`): Read-Only Phase 3 Ledger Conformance Audit
 - **Isolation & Publication Boundaries**:
-  - Main repository `/Volumes/SSD-512G-Mac/business/cad/cadf` stays strictly clean at `b3b8556` while Phase 3 runs in `/tmp/cadf-p3-worktree` (`feat/phase3-official-adapters`) with `CARGO_TARGET_DIR=/tmp/cadf-p3-target`.
+  - Main repository `<repo-root>` stays strictly clean at `b3b8556` while Phase 3 runs in `/tmp/cadf-p3-worktree` (`feat/phase3-official-adapters`) with `CARGO_TARGET_DIR=/tmp/cadf-p3-target`.
   - No merge to `main`, no GitHub push, no external repo creation (`techton7/cadf-release`), and no GitHub Release publication until read-only audit verdict is **PASS (0 Blocker, 0 Minor)** and Manager/User approves.
 
 ---
@@ -21,7 +21,7 @@
 | **P3-D1** | **CADF-Bound `QSAVE` & `SAVEAS` Interception**: Intercept `QSAVE` on CADF-bound docs (`SessionStore`) via `AcApDocManagerReactor::documentLockModeChanged` + `veto()` -> queue `CADFSAVE_BOUND` -> save directly to bound `.cadf` path + `acdbSetDbmod(db, 0)`. Intercept `SAVEAS` on **CADF-bound docs ONLY** (zero impact on regular `.dwg` docs): veto native `SAVEAS` safely inside `documentLockModeChanged` and queue a deferred dispatcher command (`CADFSAVEAS_DISPATCH`, executed outside the lock notification!) prompting `.cadf` vs native DWG/DXF (`FILEDIA=1` dialog or `FILEDIA=0` command-line `[Cadf/Dwg] <Cadf>`). If `.cadf` -> invoke `CADFSAVEAS` (new `.cadf` path, rebind session, `acdbSetDbmod(db, 0)`); if DWG/DXF -> set one-shot `bypass_next_saveas` guard and invoke native `_.SAVEAS` (detaching `.cadf` binding on `saveComplete`). Keep explicit `CADFSAVEAS` available anytime. |
 | **P3-D2** | **`DBMOD` Reset Strategy**: Use documented `AcApDocument::pushDbmod()`/`popDbmod()` around `CADFOPEN` import + binary-verified `acdbSetDbmod(db, 0)` after `CADFSAVE`, `CADFSAVEAS`, `CADFOPEN`, and close-"No" (verified exported across ARX Mac 25, ARX Win 24–27, BRX Mac V24, BRX Win 25). |
 | **P3-D3** | **OS `.cadf` Associations & Drag-Drop**: Non-clobbering "Open With" via macOS launcher app (`UTImportedTypeDeclarations`/`UTExportedTypeDeclarations` UTI `org.techton7.cadf`, `LSHandlerRank="Alternate"`) + Windows `HKCU\Software\Classes\.cadf\OpenWithProgids` (`CADF.AutoCAD.1` / `CADF.BricsCAD.1`) so TechtonCAD retains default `.cadf` ownership. Defer Windows MFC `COleDropTarget` canvas drag-drop to preserve zero-MFC clean-room CMake builds. |
-| **P3-D4** | **Two-Tier CI & Release Isolation**: Tier 1 public GitHub-hosted CI in `techton7/cadf` (`.github/workflows/ci.yml`, 0 proprietary SDKs, 0 self-hosted runners). Tier 2 private release orchestrator workflow/scripts (`docs/release-orchestrator/` + `adapters/arx/packaging/`) designed for `techton7/cadf-release` on self-hosted Mac + `windows-mom` runners (never running untrusted PRs on self-hosted machines). |
+| **P3-D4** | **Two-Tier CI & Release Isolation**: Tier 1 public GitHub-hosted CI in `techton7/cadf` (`.github/workflows/ci.yml`, 0 proprietary SDKs, 0 self-hosted runners). Tier 2 private release orchestrator workflow/scripts (`docs/release-orchestrator/` + `adapters/arx/packaging/`) designed for `techton7/cadf-release` on self-hosted Mac + `<self-hosted-windows-runner>` runners (never running untrusted PRs on self-hosted machines). |
 | **P3-D5** | **Extensible Secret-Gated Signing & Notarization**: Wire complete macOS `codesign`/`productsign`/`xcrun notarytool` + Windows `signtool.exe` signing hooks driven by environment/secret parameters (allowing future org certs and downstream custom-adapter builders to inject their own identity), with `unsigned-preview` mode (ad-hoc + `SHA256SUMS.txt`) for immediate AC-4 verification. |
 | **P3-D6** | **Packaging Formats**: Windows WiX v4 `.msi` + macOS `.pkg` (`pkgbuild`/`productbuild`) + cross-platform portable `CADF.bundle.zip` + `SHA256SUMS.txt`. |
 | **P3-D7** | **SDK Matrix & Live Test Hosts**: Build matrix covers Windows AutoCAD 2024 (`R24.3`), 2025 (`R25.0`), 2026 (`R25.1`), 2027 (`R26.0`), macOS AutoCAD 2024/2025, macOS BricsCAD V24, and Windows BricsCAD V24/V25. Live verification runs on macOS AutoCAD 2025, macOS BricsCAD V24, Windows AutoCAD 2027, and Windows BricsCAD V24 (with Windows BricsCAD V25 `brx25.lib` compile/link cleanly verified). |
@@ -67,7 +67,7 @@ Split `adapters/arx/CMakeLists.txt` into:
 
 - **Host Parity Shim (`host_compat.{hpp,cpp}`)**:
   - `set_doc_title(AcApDocument*, const std::string& utf8)` -> `AcApDocument::setDocTitle`.
-  - `reset_dbmod(AcDbDatabase*)` -> `acdbSetDbmod(db, 0)` (declared via `ArxUndocumented.h` under BRX and `extern int acdbSetDbmod(AcDbDatabase*, int);` under ARX).
+  - `reset_dbmod(AcDbDatabase*)` -> `acdbSetDbmod(db, 0)` (`extern int acdbSetDbmod(AcDbDatabase*, int);` declared uniformly for both ARX and BRX without including MFC-dependent `ArxUndocumented.h`).
   - Zero `ACRX_DECLARE_MEMBERS` on transient reactor subclasses (BRX `KnownDifferences.txt:85-94`); zero ARX-only overrides (`documentTitleUpdated`, `beginCloseAll`, `getDocumentIterator`).
 - **`SessionStore` (`session_store.{hpp,cpp}`)**:
   - Keyed by `AcDbDatabase*`: `{ bound_cadf_path, in_cadf_op, bypass_next_saveas, prompt_in_progress }`.
@@ -105,7 +105,7 @@ Split `adapters/arx/CMakeLists.txt` into:
 ### 4.3 Tier 1 Public CI & Tier 2 Release Orchestrator / Packaging (P3-D4, P3-D5, P3-D6)
 
 - **Tier 1 Public CI (`.github/workflows/ci.yml`)**: runs on `pull_request` and `push` to `main` across `ubuntu-latest`, `macos-latest`, `windows-latest` with zero proprietary SDKs and zero self-hosted runners (fmt, test, clippy, rustdoc, `no_std`, `wasm32`, `header_drift`, C99/C++17 ABI harness, 10k/100k Rust benchmark smoke).
-- **Tier 2 Release Orchestrator Templates (`docs/release-orchestrator/`)**: documented `release-adapters.yml` + runbook ready for private repo `techton7/cadf-release` (self-hosted Mac + `techton7.windows-mom`), completely isolating proprietary SDKs and signing secrets from public `techton7/cadf`.
+- **Tier 2 Release Orchestrator Templates (`docs/release-orchestrator/`)**: documented `release-adapters.yml` + runbook ready for private repo `techton7/cadf-release` (self-hosted Mac + `<self-hosted-windows-runner>`), completely isolating proprietary SDKs and signing secrets from public `techton7/cadf`.
 - **Packaging & Secret-Gated Signing Scripts (`adapters/arx/packaging/`)**:
   - `package_macos.sh`: builds `CADF.bundle`, `CADF Launcher.app`, portable `CADFAdapter-vX.Y.Z-bundle-portable.zip`, macOS `.pkg` (`pkgbuild`/`productbuild`), and `SHA256SUMS.txt`. Supports `--mode release` (fails closed if `MACOS_SIGN_IDENTITY`/`MACOS_INSTALLER_IDENTITY`/`NOTARY_*` missing) and `--mode unsigned-preview` (ad-hoc sign + checksums).
   - `package_windows.ps1` + WiX v4 `CADFAdapter.wxs`: builds portable `CADF.bundle`, `cadf_launcher.exe`, WiX v4 `.msi` (`wix build`), optional `signtool.exe` signing (`WIN_SIGN_CERT_PFX`/`WIN_SIGN_CERT_SHA1` + RFC 3161 timestamp, fail-closed in `release`, clean skip in `unsigned-preview`), and `SHA256SUMS.txt`.
@@ -128,6 +128,6 @@ Split `adapters/arx/CMakeLists.txt` into:
    - Multi-version compile matrix passes: Win AutoCAD 2024/2025/2026/2027, Mac AutoCAD 2024/2025, Mac BricsCAD V24, Win BricsCAD V24 & V25.
 4. **Packaging, Non-Clobbering Associations & Audit (`P3-S3`, `P3-S4`, `P3-S5`)**:
    - `package_macos.sh --mode unsigned-preview` produces valid `CADFAdapter-*-macos.pkg`, `CADFAdapter-*-bundle-portable.zip`, `PackageContents.xml` (`OS="MacOS"`, `ApplicationAddins`), `CADF Launcher.app` (`LSHandlerRank="Alternate"`), and `SHA256SUMS.txt` (verified via `shasum -a 256 -c`).
-   - `package_windows.ps1 -Mode unsigned-preview` produces valid WiX v4 `.msi` (or verifies `.wxs` + portable zip + `cadf_launcher.exe` + `SHA256SUMS.txt` on `win-desktop`).
+   - `package_windows.ps1 -Mode unsigned-preview` produces valid WiX v4 `.msi` (or verifies `.wxs` + portable zip + `cadf_launcher.exe` + `SHA256SUMS.txt` on `<windows-test-host>`).
    - Zero vendor SDK headers/binaries and zero private machine paths in `git ls-files`.
    - Read-only `gemini-4-neon-high` conformance audit achieves **PASS (0 Blocker, 0 Minor)**.

@@ -4,6 +4,7 @@
 # Supports secret-gated --mode release (fail-closed) and --mode unsigned-preview (ad-hoc).
 
 set -euo pipefail
+export COPYFILE_DISABLE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGING_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -166,6 +167,8 @@ sign_target "${LAUNCHER_APP}"
 ZIP_NAME="CADFAdapter-v${VERSION}-macos-bundle-portable.zip"
 ZIP_PATH="${OUT_DIR}/${ZIP_NAME}"
 rm -f "${ZIP_PATH}"
+xattr -cr "${BUNDLE_DIR}" "${LAUNCHER_APP}" 2>/dev/null || true
+find "${STAGE_DIR}" -name '._*' -delete
 echo "[cadf-pkg] Creating portable archive: ${ZIP_NAME}..."
 (
     cd "${STAGE_DIR}"
@@ -196,22 +199,72 @@ mkdir -p "${BUNDLE_ROOT}/Applications/Autodesk/ApplicationAddins"
 mkdir -p "${LAUNCHER_ROOT}/Applications/Utilities"
 cp -R "${BUNDLE_DIR}" "${BUNDLE_ROOT}/Applications/Autodesk/ApplicationAddins/CADF.bundle"
 cp -R "${LAUNCHER_APP}" "${LAUNCHER_ROOT}/Applications/Utilities/CADF Launcher.app"
+xattr -cr "${BUNDLE_ROOT}" "${LAUNCHER_ROOT}" 2>/dev/null || true
+find "${BUNDLE_ROOT}" "${LAUNCHER_ROOT}" -name '._*' -delete
 
 PKG_COMPONENTS_DIR="${WORK_DIR}/components"
 mkdir -p "${PKG_COMPONENTS_DIR}"
 
+disable_relocatable_components() {
+    local plist_path="$1"
+    python3 -c '
+import plistlib, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    comps = plistlib.load(f)
+for comp in comps:
+    comp["BundleIsRelocatable"] = False
+with open(path, "wb") as f:
+    plistlib.dump(comps, f)
+' "${plist_path}"
+}
+
+BUNDLE_COMPONENT_PLIST="${WORK_DIR}/cadf-bundle-components.plist"
+LAUNCHER_COMPONENT_PLIST="${WORK_DIR}/cadf-launcher-components.plist"
+
+pkgbuild --analyze --root "${BUNDLE_ROOT}" "${BUNDLE_COMPONENT_PLIST}"
+disable_relocatable_components "${BUNDLE_COMPONENT_PLIST}"
+
+pkgbuild --analyze --root "${LAUNCHER_ROOT}" "${LAUNCHER_COMPONENT_PLIST}"
+disable_relocatable_components "${LAUNCHER_COMPONENT_PLIST}"
+
+strip_pkg_appledouble() {
+    local pkg_path="$1"
+    local root_dir="$2"
+    local tmp_expand="${WORK_DIR}/expand-$(basename "${pkg_path}" .pkg)"
+    local tmp_bom="${WORK_DIR}/bom-$(basename "${pkg_path}" .pkg).txt"
+    local tmp_out="${pkg_path}.clean"
+
+    rm -rf "${tmp_expand}" "${tmp_bom}" "${tmp_out}"
+    pkgutil --expand "${pkg_path}" "${tmp_expand}"
+    lsbom "${tmp_expand}/Bom" | grep -vE $'(^|/)\._' > "${tmp_bom}"
+    mkbom -i "${tmp_bom}" "${tmp_expand}/Bom"
+    (
+        cd "${root_dir}"
+        find . -not -name '.DS_Store' -not -name '._*' -print | LC_ALL=C sort | \
+            COPYFILE_DISABLE=1 cpio -o --format odc 2>/dev/null | gzip -9 > "${tmp_expand}/Payload"
+    )
+    pkgutil --flatten "${tmp_expand}" "${tmp_out}"
+    mv "${tmp_out}" "${pkg_path}"
+    rm -rf "${tmp_expand}" "${tmp_bom}"
+}
+
 pkgbuild \
     --root "${BUNDLE_ROOT}" \
+    --component-plist "${BUNDLE_COMPONENT_PLIST}" \
     --identifier "org.techton7.cadf.adapter.bundle" \
     --version "${VERSION}" \
     --scripts "${PKG_SCRIPTS_DIR}" \
     "${PKG_COMPONENTS_DIR}/cadf-bundle.pkg"
+strip_pkg_appledouble "${PKG_COMPONENTS_DIR}/cadf-bundle.pkg" "${BUNDLE_ROOT}"
 
 pkgbuild \
     --root "${LAUNCHER_ROOT}" \
+    --component-plist "${LAUNCHER_COMPONENT_PLIST}" \
     --identifier "org.techton7.cadf.adapter.launcher" \
     --version "${VERSION}" \
     "${PKG_COMPONENTS_DIR}/cadf-launcher.pkg"
+strip_pkg_appledouble "${PKG_COMPONENTS_DIR}/cadf-launcher.pkg" "${LAUNCHER_ROOT}"
 
 DIST_XML="${WORK_DIR}/distribution.xml"
 cat > "${DIST_XML}" <<EOF

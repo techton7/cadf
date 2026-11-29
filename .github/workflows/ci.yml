@@ -83,7 +83,7 @@ jobs:
         run: |
           out="$(cargo run --release -p cadf-ffi --example cadf_bench -- --bench 10000)"
           printf '%s\n' "${out}"
-          python3 -c 'import json, sys; data = json.loads(sys.stdin.read()); assert data["entity_count"] == 10000' <<< "${out}"
+          python3 -c 'import json, sys; lines = [l.strip() for l in sys.stdin.read().splitlines() if l.strip()]; data = json.loads(lines[-1]); assert data["count"] == 10000 and data["verify_issues"] == 0 and data["semantic_diffs"] == 0' <<< "${out}"
 
       - name: Run 100k benchmark and validate JSON output
         if: matrix.os != 'windows-latest'
@@ -91,7 +91,7 @@ jobs:
         run: |
           out="$(cargo run --release -p cadf-ffi --example cadf_bench -- --bench 100000)"
           printf '%s\n' "${out}"
-          python3 -c 'import json, sys; data = json.loads(sys.stdin.read()); assert data["entity_count"] == 100000' <<< "${out}"
+          python3 -c 'import json, sys; lines = [l.strip() for l in sys.stdin.read().splitlines() if l.strip()]; data = json.loads(lines[-1]); assert data["count"] == 100000 and data["verify_issues"] == 0 and data["semantic_diffs"] == 0' <<< "${out}"
 
   packaging-lint:
     name: Packaging & Script Lint
