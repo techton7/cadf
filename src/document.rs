@@ -53,25 +53,25 @@ pub const CHUNK_ID_TABLES: u64 = 3;
 pub const CHUNK_ID_EXTENSIONS: u64 = 4;
 
 /// High-nibble namespace prefix for space-scoped spatial chunks (R-trees and tiles).
-const SPATIAL_CHUNK_PREFIX: u64 = 0x1000_0000_0000_0000;
+pub(crate) const SPATIAL_CHUNK_PREFIX: u64 = 0x1000_0000_0000_0000;
 
 /// High-nibble namespace prefix for authoritative blob chunks.
-const BLOB_CHUNK_PREFIX: u64 = 0x2000_0000_0000_0000;
+pub(crate) const BLOB_CHUNK_PREFIX: u64 = 0x2000_0000_0000_0000;
 
 /// High-nibble namespace prefix for disposable cache chunks.
-const DISPOSABLE_CHUNK_PREFIX: u64 = 0x3000_0000_0000_0000;
+pub(crate) const DISPOSABLE_CHUNK_PREFIX: u64 = 0x3000_0000_0000_0000;
 
 /// Mask isolating the top 4-bit chunk namespace prefix.
-const CHUNK_PREFIX_MASK: u64 = 0xF000_0000_0000_0000;
+pub(crate) const CHUNK_PREFIX_MASK: u64 = 0xF000_0000_0000_0000;
 
 /// Mask isolating the low 60-bit chunk namespace payload.
-const CHUNK_LOW60_MASK: u64 = 0x0FFF_FFFF_FFFF_FFFF;
+pub(crate) const CHUNK_LOW60_MASK: u64 = 0x0FFF_FFFF_FFFF_FFFF;
 
 /// Four-byte magic prefix for an encoded CADF blob wrapper payload.
-const BLOB_MAGIC: [u8; 4] = *b"CBLB";
+pub(crate) const BLOB_MAGIC: [u8; 4] = *b"CBLB";
 
 /// Four-byte magic prefix for an encoded CADF disposable cache wrapper payload.
-const DISPOSABLE_MAGIC: [u8; 4] = *b"CDSC";
+pub(crate) const DISPOSABLE_MAGIC: [u8; 4] = *b"CDSC";
 
 /// Computes the deterministic `SpatialIndex` ([`PackedRTree`]) chunk ID for `space_id`.
 #[must_use]
@@ -93,9 +93,33 @@ pub const fn local_tile_chunk_id(space_id: SpaceId, tile_index: u32) -> u64 {
 
 /// Extracts the owning [`SpaceId`] from a canonical `SpatialIndex` chunk ID, if it matches.
 #[must_use]
-const fn space_id_from_spatial_index_chunk_id(chunk_id: u64) -> Option<SpaceId> {
+pub(crate) const fn space_id_from_spatial_index_chunk_id(chunk_id: u64) -> Option<SpaceId> {
     if (chunk_id & CHUNK_PREFIX_MASK) == SPATIAL_CHUNK_PREFIX && (chunk_id & 0x00FF_FFFF) == 0 {
         Some(SpaceId(((chunk_id >> 24) & 0xFFFF_FFFF) as u32))
+    } else {
+        None
+    }
+}
+
+/// Extracts the owning [`SpaceId`] from a canonical Tier 0 (`Oversized`) tile chunk ID, if it matches.
+#[must_use]
+pub(crate) const fn space_id_from_oversized_tile_chunk_id(chunk_id: u64) -> Option<SpaceId> {
+    if (chunk_id & CHUNK_PREFIX_MASK) == SPATIAL_CHUNK_PREFIX && (chunk_id & 0x00FF_FFFF) == 1 {
+        Some(SpaceId(((chunk_id >> 24) & 0xFFFF_FFFF) as u32))
+    } else {
+        None
+    }
+}
+
+/// Extracts the Tier 1 `tile_slot` from a canonical local tile chunk ID belonging to `space_id`.
+#[must_use]
+pub(crate) const fn local_tile_slot_from_chunk_id(chunk_id: u64, space_id: SpaceId) -> Option<u32> {
+    let low24 = (chunk_id & 0x00FF_FFFF) as u32;
+    if (chunk_id & CHUNK_PREFIX_MASK) == SPATIAL_CHUNK_PREFIX
+        && (((chunk_id >> 24) & 0xFFFF_FFFF) as u32) == space_id.0
+        && low24 >= 2
+    {
+        Some(low24 - 2)
     } else {
         None
     }
@@ -659,7 +683,7 @@ fn encode_tagged_payload(magic: &[u8; 4], id: u64, data: &[u8]) -> Result<Vec<u8
     Ok(out)
 }
 
-fn decode_tagged_payload(
+pub(crate) fn decode_tagged_payload(
     chunk_id: u64,
     expected_prefix: u64,
     magic: &[u8; 4],

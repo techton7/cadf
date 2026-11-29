@@ -68,6 +68,7 @@ pub mod document;
 pub mod error;
 pub mod extensions;
 pub mod hash;
+pub mod indexed;
 pub mod limits;
 #[cfg(feature = "std")]
 pub mod safe_write;
@@ -107,6 +108,7 @@ pub use extensions::{
     EXTENSIONS_VERSION, EXTENSION_FLAG_STALE_BINDING, IDENTITY_TRANSFORM,
 };
 pub use hash::{verify_xxh3_64, xxh3_64};
+pub use indexed::IndexedReader;
 pub use limits::{
     checked_add_u64, checked_mul_bounded, checked_mul_usize, try_alloc_zeroed_bytes,
     try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget,

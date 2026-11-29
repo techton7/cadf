@@ -11,6 +11,10 @@ Open CAD file format (`.cadf`) v0.1 specification, `no_std + alloc` runtime engi
 - **2D/3D SoA Schema & 2-Tier Hilbert Spatial Tiling**: 7 core tables, UTF-8 `STRINGS` pool, 12 core CAD entities, Tier 0 oversized + Tier 1 Hilbert-clustered tiles with intra-tile `(draw_order, entity_id)` sorting, `rtc_origin`, `LayerSummary` bitmasks, and flat `PackedRTree`.
 - **Cross-Version Extension Safety**: `CustomEntityEnvelope` foreign-transform tracking, `BindingKind` / `OnDeletePolicy` GC, `target_fingerprint` stale-binding detection, and iterative cycle-safe `Hard`/`Soft` `refs[]` `PURGE` protection.
 - **Conformance CLI**: Zero-dependency `cadf` binary providing `verify`, `doctor`, `inspect` (`git textconv`), and `diff` (ignoring disposable cache chunks).
+- **v0.1.1 Runtime Enhancements** (zero wire-format changes):
+  - **Context-Aware AABB**: `Entity::aabb_with_context` and `partition_space_*_with_context` expand `BlockInsert` (including `MINSERT` arrays) and `Text` bounds accurately using `CoreTables` and `StringPool`.
+  - **Stable Hilbert Prefix Bucketing**: Power-of-2 quantized grid cells and deterministic `tile_slot` allocation keep unrelated tile chunk IDs stable across localized edits for verbatim compressed-chunk reuse.
+  - **Lazy Partial Tile & Blob Loading**: `IndexedReader<S>` eagerly loads only structural metadata and per-space `PackedRTree` indices (`0` spatial tile, blob, or cache bytes read on open), then lazily decodes only intersecting visible tiles (`query_space_tiles`, `load_tile`, `load_combined_tile`, `query_and_merge`, `query_and_merge_filtered`) and requested blobs/caches (`load_blob`, `load_disposable_cache`).
 
 ## Feature Flags
 

@@ -186,3 +186,18 @@ Every slice is complete only when all corresponding failure-mode assertions exec
    - Saving an unchanged document produces byte-identical `.cadf` output.
    - Modifying entities in Tile 3 copies compressed bytes for Tiles 1, 2, and 4 verbatim (verified by instrumentation counter: 0 re-decompressions / 0 re-compressions of untouched tiles).
    - `cadf diff` produces stable, panic-free structural diffs ignoring disposable `cache` chunks.
+
+---
+
+## 6. v0.1.1 Runtime Addendum (Backwards-Compatible, Zero Wire Changes)
+
+`v0.1.1` keeps the CADF `0.1` binary wire format unchanged while strengthening runtime spatial indexing, partial loading, and chunk reuse:
+
+1. **Context-Aware Entity AABB (`Entity::aabb_with_context`)**:
+   - `BlockInsert` bounds transform the referenced `BlockDefinition::local_aabb` through `base_point`, non-uniform `scale`, `rotation`, `position`, and `MINSERT` (`rows`/`cols`/`row_spacing`/`col_spacing`) arrays; `Text` bounds incorporate `TextStyle` width/height and string length from `StringPool`.
+   - `Document` saving and `partition_space_*_with_context` use context-aware AABBs so Tier 1 MBRs and Tier 0 oversized classification reflect true rendered extents.
+2. **Stable Hilbert Prefix Bucketing (`PartitionConfig::stable_cell_size`, `max_tile_entities`)**:
+   - Tier 1 local entities are bucketed by power-of-2 quantized world grid cells with deterministic `tile_slot` derivation (`local_tile_chunk_id(space_id, tile_slot)`), preventing localized insertions or deletions from shifting unrelated tile chunk IDs and preserving verbatim compressed-chunk reuse.
+3. **High-Level Lazy Partial Reader (`IndexedReader<S: ChunkSource>`)**:
+   - `IndexedReader::open_indexed` (and `open_indexed_path` under `std`) enforces O(1) superblock recovery, TOCTOU checks, and O(1) `extensions_required` gating, eagerly decoding only `Strings`, `Metadata`, `Tables`, `Extension`, and per-space `SpatialIndex` (`PackedRTree`) chunks while reading **0 bytes** of `SpatialTile`, `Blob`, or `DisposableCache` payloads.
+   - `query_space_tiles` performs zero-I/O viewport and frozen/hidden layer culling (prepending any Tier 0 `Oversized` chunk); `load_tile`, `load_combined_tile`, `query_and_merge`, `query_and_merge_filtered`, `load_blob`, and `load_disposable_cache` lazily decode only requested chunks while accumulating `ChunkProvenance` for verbatim reuse.
