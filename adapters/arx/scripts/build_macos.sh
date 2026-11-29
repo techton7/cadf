@@ -17,6 +17,7 @@ BRX_SDK_DIR="${BRX_SDK_DIR:-}"
 AUTOCAD_FRAMEWORKS="${AUTOCAD_FRAMEWORKS:-/Applications/Autodesk/AutoCAD 2025/AutoCAD 2025.app/Contents/Frameworks}"
 BRICSCAD_APP="${BRICSCAD_APP:-/Applications/BricsCAD V24.app/Contents/MacOS}"
 BRX_MACOS_LIB_NAME="${BRX_MACOS_LIB_NAME:-brx24}"
+CADF_ENABLE_LIFECYCLE_REACTORS="${CADF_ENABLE_LIFECYCLE_REACTORS:-ON}"
 
 build_arx() {
     if [[ -z "${ARX_SDK_DIR}" || ! -d "${ARX_SDK_DIR}" ]]; then
@@ -38,6 +39,7 @@ build_arx() {
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_OSX_ARCHITECTURES=arm64 \
         -DCADF_HOST_TARGET=ARX \
+        -DCADF_ENABLE_LIFECYCLE_REACTORS="${CADF_ENABLE_LIFECYCLE_REACTORS}" \
         -DCADF_FFI_LIB="${ffi_lib}" \
         -DARX_SDK_DIR="${ARX_SDK_DIR}" \
         -DAUTOCAD_FRAMEWORKS="${AUTOCAD_FRAMEWORKS}"
@@ -72,6 +74,7 @@ build_brx() {
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_OSX_ARCHITECTURES=x86_64 \
         -DCADF_HOST_TARGET=BRX \
+        -DCADF_ENABLE_LIFECYCLE_REACTORS="${CADF_ENABLE_LIFECYCLE_REACTORS}" \
         -DCADF_FFI_LIB="${ffi_lib}" \
         -DBRX_SDK_DIR="${BRX_SDK_DIR}" \
         -DBRICSCAD_APP="${BRICSCAD_APP}" \

@@ -9,7 +9,9 @@ param(
     [string]$ArxSdkDir = $env:ARX_SDK_DIR,
     [string]$BrxSdkDir = $env:BRX_SDK_DIR,
     [string]$ArxWinVer = "24",
-    [string]$BrxWinLibName = "brx25"
+    [string]$BrxWinLibName = "brx25",
+    [ValidateSet("ON", "OFF")]
+    [string]$EnableLifecycleReactors = $(if ($env:CADF_ENABLE_LIFECYCLE_REACTORS) { $env:CADF_ENABLE_LIFECYCLE_REACTORS } else { "ON" })
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,6 +41,7 @@ function Build-HostTarget {
         "-B", $BuildDir,
         "-A", "x64",
         "-DCADF_HOST_TARGET=$HostKind",
+        "-DCADF_ENABLE_LIFECYCLE_REACTORS=$EnableLifecycleReactors",
         "-DCADF_FFI_LIB=$FfiLib"
     )
 
