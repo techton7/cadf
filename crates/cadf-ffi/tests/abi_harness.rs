@@ -52,10 +52,15 @@ fn configure_clang_link_args(cmd: &mut Command) {
     #[cfg(target_env = "msvc")]
     {
         // Match Rust's dynamic CRT (`/MD`) on Windows MSVC, allow Clang+newer MSVC STL on runners,
-        // and link required Win32 system libs (including `synchronization` for std futex).
+        // suppress conflicting static CRT defaultlibs, and link required Win32 system libs.
         cmd.args([
             "-fms-runtime-lib=dll",
             "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+            "-Wl,/NODEFAULTLIB:libcmt.lib",
+            "-Wl,/NODEFAULTLIB:libucrt.lib",
+            "-lmsvcrt",
+            "-lucrt",
+            "-lvcruntime",
             "-lws2_32",
             "-luserenv",
             "-lbcrypt",
