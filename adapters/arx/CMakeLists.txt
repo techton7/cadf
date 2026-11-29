@@ -142,7 +142,6 @@ elseif(WIN32)
             _ADESK_WINDOWS_
             UNICODE
             _UNICODE
-            _NATIVE_WCHAR_T_DEFINED
             NOMINMAX
             ACDB_EXT
             ACRXAPP
