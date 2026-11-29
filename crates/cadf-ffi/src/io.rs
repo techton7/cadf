@@ -1,7 +1,7 @@
 //! Document and IndexedReader I/O functions (`open_path`, `open_buffer`, `save_path`, `save_buffer`, spatial queries).
 
 use std::ffi::{c_char, CStr};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use cadf::{
@@ -52,11 +52,11 @@ unsafe fn parse_load_options(options: *const CadfLoadOptions) -> FfiResult<(Limi
     Ok((limits, exts))
 }
 
-/// Parses a NUL-terminated UTF-8 C path string.
+/// Parses a NUL-terminated UTF-8 C path string into an owned `PathBuf`.
 ///
 /// # Safety
 /// `path` must be a valid NUL-terminated C string when non-null.
-unsafe fn parse_c_path(path: *const c_char, name: &str) -> FfiResult<&'static Path> {
+unsafe fn parse_c_path(path: *const c_char, name: &str) -> FfiResult<PathBuf> {
     if path.is_null() {
         return Err(FfiError::null_ptr(name));
     }
@@ -68,7 +68,7 @@ unsafe fn parse_c_path(path: *const c_char, name: &str) -> FfiResult<&'static Pa
     if s.is_empty() {
         return Err(FfiError::invalid_arg(format!("{name} must not be empty")));
     }
-    Ok(Path::new(s))
+    Ok(PathBuf::from(s))
 }
 
 struct ParsedSaveOptions<'a> {

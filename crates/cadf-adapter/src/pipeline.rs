@@ -236,23 +236,31 @@ pub fn write_document_to_host(
     }
 
     // Optional ExtensionDataPort.
-    if !doc.extensions.records.is_empty() {
-        if caps.supports_extensions {
+    if !doc.extensions.records.is_empty() || !doc.blobs.is_empty() {
+        let written = if caps.supports_extensions {
             if let Some(ext_port) = writer.extension_data_port() {
                 ext_port.write_extensions(&doc.extensions)?;
+                true
+            } else {
+                false
             }
-        } else if caps.fallback_policy == FallbackPolicy::StrictReject {
-            return Err(AdapterError::UnsupportedFeature {
-                feature: "ExtensionRecord",
-                entity_id: None,
-            });
         } else {
+            false
+        };
+        if !written {
+            if caps.fallback_policy == FallbackPolicy::StrictReject {
+                return Err(AdapterError::UnsupportedFeature {
+                    feature: "ExtensionRecord",
+                    entity_id: None,
+                });
+            }
             report.diagnostics.push(AdapterDiagnostic::warning(
                 DiagnosticCode::UnmappedPropertyDropped,
                 None,
                 format!(
-                    "Host lacks ExtensionDataPort; {} extension record(s) not written",
-                    doc.extensions.records.len()
+                    "Host lacks ExtensionDataPort; {} extension record(s) and {} blob(s) not written",
+                    doc.extensions.records.len(),
+                    doc.blobs.len()
                 ),
             ));
         }

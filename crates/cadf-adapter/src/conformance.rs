@@ -126,6 +126,11 @@ pub fn filter_document_for_conformance(
                 .spaces
                 .get(&layout.space_id)
                 .is_none_or(|ents| ents.is_empty())
+            && !candidate
+                .extensions
+                .custom_entities
+                .iter()
+                .any(|ce| ce.space_id == layout.space_id)
         {
             dropped_spaces.insert(layout.space_id);
             return false;

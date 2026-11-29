@@ -622,3 +622,143 @@ fn conformance_policy_tolerates_synthesized_layout1_only_for_host_profile() {
         );
     }
 }
+
+struct MissingExtensionPortHost {
+    inner: MockHost,
+}
+
+impl HostWriter for MissingExtensionPortHost {
+    fn capabilities(&self) -> HostCapabilities {
+        HostWriter::capabilities(&self.inner)
+    }
+    fn begin_write(&mut self) -> AdapterResult<()> {
+        self.inner.begin_write()
+    }
+    fn write_metadata(&mut self, metadata: &Metadata, strings: &StringPool) -> AdapterResult<()> {
+        self.inner.write_metadata(metadata, strings)
+    }
+    fn write_tables(&mut self, tables: &CoreTables, strings: &StringPool) -> AdapterResult<()> {
+        self.inner.write_tables(tables, strings)
+    }
+    fn write_entities(
+        &mut self,
+        space_id: SpaceId,
+        entities: &[Entity],
+        strings: &StringPool,
+    ) -> AdapterResult<()> {
+        self.inner.write_entities(space_id, entities, strings)
+    }
+    fn finish_write(&mut self) -> AdapterResult<()> {
+        self.inner.finish_write()
+    }
+    fn extension_data_port(&mut self) -> Option<&mut dyn ExtensionDataPort> {
+        None
+    }
+}
+
+#[test]
+fn supports_extensions_true_with_none_port_routes_to_fallback_policy() {
+    let mut doc = base_doc();
+    let mut ids = IdGenerator::new(33);
+    let e1 = ids.next_id();
+    doc.spaces.entry(SpaceId(0)).or_default().push(Entity {
+        common: CommonProps::new(e1, 1, LayerId(0)),
+        geometry: EntityGeometry::Point([1.0, 2.0, 0.0]),
+    });
+    doc.extensions.extensions_used.push(ExtensionDecl {
+        id: 1,
+        version_major: 1,
+        version_minor: 0,
+        name: "cadf.test.ext".to_string(),
+    });
+    doc.extensions.records.push(ExtensionRecord {
+        record_id: 1,
+        extension_id: 1,
+        binding: cadf::BindingKind::EntityAttached {
+            target_id: e1,
+            on_delete: OnDeletePolicy::CascadeDelete,
+            target_fingerprint: 0,
+            on_target_modify: OnTargetModifyPolicy::PreserveAndFlagStale,
+        },
+        flags: 0,
+        refs: Vec::new(),
+        payload_bytes: vec![1, 2, 3],
+    });
+
+    // DegradeWithWarning emits UnmappedPropertyDropped instead of silently dropping.
+    let mut warn_caps = HostCapabilities::full();
+    warn_caps.supports_extensions = true;
+    warn_caps.fallback_policy = FallbackPolicy::DegradeWithWarning;
+    let mut warn_host = MissingExtensionPortHost {
+        inner: MockHost::new(warn_caps),
+    };
+    let report = write_document_to_host(&doc, &mut warn_host, 16).unwrap();
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == DiagnosticCode::UnmappedPropertyDropped));
+
+    // StrictReject returns AdapterError::UnsupportedFeature.
+    let mut strict_caps = HostCapabilities::full();
+    strict_caps.supports_extensions = true;
+    strict_caps.fallback_policy = FallbackPolicy::StrictReject;
+    let mut strict_host = MissingExtensionPortHost {
+        inner: MockHost::new(strict_caps),
+    };
+    let err = write_document_to_host(&doc, &mut strict_host, 16).unwrap_err();
+    assert!(matches!(
+        err,
+        AdapterError::UnsupportedFeature {
+            feature: "ExtensionRecord",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn conformance_filter_preserves_tolerated_layout_with_custom_entity() {
+    let reference = base_doc();
+    let mut candidate = base_doc();
+    let layout1 = candidate.strings.intern("Layout1").unwrap();
+    candidate.tables.layouts.push(Layout {
+        space_id: SpaceId(1),
+        name: layout1,
+        kind: LayoutKind::PaperSpace,
+        extents: Aabb3::from_point([0.0, 0.0, 0.0]).unwrap(),
+        active: false,
+    });
+    candidate.extensions.extensions_used.push(ExtensionDecl {
+        id: 1,
+        version_major: 1,
+        version_minor: 0,
+        name: "cadf.test.custom".to_string(),
+    });
+    candidate
+        .extensions
+        .custom_entities
+        .push(CustomEntityEnvelope {
+            entity_id: EntityId::new(900).unwrap(),
+            extension_id: 1,
+            space_id: SpaceId(1),
+            layer_id: LayerId(0),
+            draw_order: 1,
+            aabb: Aabb3::new([0.0, 0.0, 0.0], [5.0, 5.0, 0.0]).unwrap(),
+            envelope_transform: IDENTITY_TRANSFORM,
+            transform_policy: TransformPolicy::Rigid2D,
+            proxy_geometry_ref: None,
+            flags: 0,
+            refs: Vec::new(),
+            payload_bytes: vec![0xAA, 0xBB],
+        });
+
+    let policy = HostConformancePolicy::for_profile(HostProfile::AutoCad);
+    let filtered = cadf_adapter::filter_document_for_conformance(&reference, &candidate, &policy);
+    assert!(
+        filtered
+            .tables
+            .layouts
+            .iter()
+            .any(|l| l.space_id == SpaceId(1)),
+        "Layout1 holding a CustomEntityEnvelope must not be dropped"
+    );
+}

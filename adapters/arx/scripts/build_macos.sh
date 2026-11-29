@@ -12,13 +12,18 @@ TARGET_MODE="${1:-all}" # arx | brx | all
 BUILD_ROOT="${CADF_ADAPTER_BUILD_DIR:-/tmp/cadf-p2-build}"
 CARGO_TARGET="${CARGO_TARGET_DIR:-/tmp/cadf-p2-target}"
 
-ARX_SDK_DIR="${ARX_SDK_DIR:-/Volumes/SSD-512G-Mac/business/cad/plugin/sdk/arx/mac/25}"
-BRX_SDK_DIR="${BRX_SDK_DIR:-/Volumes/SSD-512G-Mac/business/cad/plugin/sdk/brx/25}"
+ARX_SDK_DIR="${ARX_SDK_DIR:-}"
+BRX_SDK_DIR="${BRX_SDK_DIR:-}"
 AUTOCAD_FRAMEWORKS="${AUTOCAD_FRAMEWORKS:-/Applications/Autodesk/AutoCAD 2025/AutoCAD 2025.app/Contents/Frameworks}"
 BRICSCAD_APP="${BRICSCAD_APP:-/Applications/BricsCAD V24.app/Contents/MacOS}"
 BRX_MACOS_LIB_NAME="${BRX_MACOS_LIB_NAME:-brx24}"
 
 build_arx() {
+    if [[ -z "${ARX_SDK_DIR}" || ! -d "${ARX_SDK_DIR}" ]]; then
+        echo "ERROR: ARX_SDK_DIR environment variable must be set to an existing directory" >&2
+        exit 1
+    fi
+
     echo "[cadf-adapter] Building cadf-ffi staticlib (aarch64-apple-darwin)..."
     CARGO_TARGET_DIR="${CARGO_TARGET}" cargo build \
         --manifest-path "${REPO_ROOT}/Cargo.toml" \
@@ -42,6 +47,11 @@ build_arx() {
 }
 
 build_brx() {
+    if [[ -z "${BRX_SDK_DIR}" || ! -d "${BRX_SDK_DIR}" ]]; then
+        echo "ERROR: BRX_SDK_DIR environment variable must be set to an existing directory" >&2
+        exit 1
+    fi
+
     echo "[cadf-adapter] Building cadf-ffi staticlib (x86_64-apple-darwin)..."
     if [[ -n "${RUSTC:-}" ]]; then
         CARGO_TARGET_DIR="${CARGO_TARGET}" RUSTC="${RUSTC}" cargo build \

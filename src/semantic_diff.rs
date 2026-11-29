@@ -1706,6 +1706,88 @@ fn diff_extension_records(
             (Some(_), None) => push_diff(entries, path, "removed".to_string()),
             (None, Some(_)) => push_diff(entries, path, "added".to_string()),
             (Some(a), Some(b)) => {
+                match (&a.binding, &b.binding) {
+                    (
+                        BindingKind::EntityAttached {
+                            on_delete: od_a,
+                            on_target_modify: om_a,
+                            target_fingerprint: fp_a,
+                            ..
+                        },
+                        BindingKind::EntityAttached {
+                            on_delete: od_b,
+                            on_target_modify: om_b,
+                            target_fingerprint: fp_b,
+                            ..
+                        },
+                    ) => {
+                        if od_a != od_b {
+                            push_diff(
+                                entries,
+                                format!("{path}.binding.on_delete"),
+                                format!("{od_a:?} -> {od_b:?}"),
+                            );
+                        }
+                        if om_a != om_b {
+                            push_diff(
+                                entries,
+                                format!("{path}.binding.on_target_modify"),
+                                format!("{om_a:?} -> {om_b:?}"),
+                            );
+                        }
+                        if fp_a != fp_b {
+                            push_diff(
+                                entries,
+                                format!("{path}.binding.target_fingerprint"),
+                                format!("0x{fp_a:016x} -> 0x{fp_b:016x}"),
+                            );
+                        }
+                    }
+                    (
+                        BindingKind::MultiEntityAttached {
+                            on_any_delete: od_a,
+                            on_target_modify: om_a,
+                            target_fingerprints: fp_a,
+                            ..
+                        },
+                        BindingKind::MultiEntityAttached {
+                            on_any_delete: od_b,
+                            on_target_modify: om_b,
+                            target_fingerprints: fp_b,
+                            ..
+                        },
+                    ) => {
+                        if od_a != od_b {
+                            push_diff(
+                                entries,
+                                format!("{path}.binding.on_any_delete"),
+                                format!("{od_a:?} -> {od_b:?}"),
+                            );
+                        }
+                        if om_a != om_b {
+                            push_diff(
+                                entries,
+                                format!("{path}.binding.on_target_modify"),
+                                format!("{om_a:?} -> {om_b:?}"),
+                            );
+                        }
+                        if fp_a != fp_b {
+                            push_diff(
+                                entries,
+                                format!("{path}.binding.target_fingerprints"),
+                                format!("{fp_a:?} -> {fp_b:?}"),
+                            );
+                        }
+                    }
+                    (BindingKind::DocumentScoped, BindingKind::DocumentScoped) => {}
+                    _ => {
+                        push_diff(
+                            entries,
+                            format!("{path}.binding"),
+                            "binding kind mismatch".to_string(),
+                        );
+                    }
+                }
                 // Byte-for-byte payload comparison (never approximated by tol).
                 if a.payload_bytes != b.payload_bytes {
                     push_diff(
@@ -2157,5 +2239,136 @@ mod tests {
             diff_documents_semantic(&left, &right_bad_pos, &SemanticDiffOptions::default())
                 .unwrap();
         assert!(!rep_bad_pos.is_empty());
+    }
+
+    #[test]
+    fn extension_record_binding_policy_and_fingerprint_mutations_are_detected() {
+        let mut left = make_base_doc();
+        let mut ids = IdGenerator::new(123);
+        let e1 = ids.next_id();
+        let e2 = ids.next_id();
+        left.spaces.entry(SpaceId(0)).or_default().extend([
+            Entity {
+                common: CommonProps::new(e1, 1, LayerId(0)),
+                geometry: EntityGeometry::Point([0.0, 0.0, 0.0]),
+            },
+            Entity {
+                common: CommonProps::new(e2, 2, LayerId(0)),
+                geometry: EntityGeometry::Point([1.0, 0.0, 0.0]),
+            },
+        ]);
+        left.extensions.extensions_used.push(ExtensionDecl {
+            id: 1,
+            version_major: 1,
+            version_minor: 0,
+            name: "test.ext".to_string(),
+        });
+        left.extensions.records.push(ExtensionRecord {
+            record_id: 10,
+            extension_id: 1,
+            binding: BindingKind::EntityAttached {
+                target_id: e1,
+                on_delete: OnDeletePolicy::CascadeDelete,
+                target_fingerprint: 0x1111,
+                on_target_modify: OnTargetModifyPolicy::PreserveAndFlagStale,
+            },
+            flags: 0,
+            refs: Vec::new(),
+            payload_bytes: vec![1, 2, 3],
+        });
+        left.extensions.records.push(ExtensionRecord {
+            record_id: 20,
+            extension_id: 1,
+            binding: BindingKind::MultiEntityAttached {
+                target_ids: vec![e1, e2],
+                on_any_delete: OnDeletePolicy::CascadeDelete,
+                target_fingerprints: vec![0xAAAA, 0xBBBB],
+                on_target_modify: OnTargetModifyPolicy::PreserveAndFlagStale,
+            },
+            flags: 0,
+            refs: Vec::new(),
+            payload_bytes: vec![4, 5, 6],
+        });
+
+        // 1. Mutate EntityAttached::on_delete
+        let mut r_od = left.clone();
+        if let BindingKind::EntityAttached {
+            ref mut on_delete, ..
+        } = r_od.extensions.records[0].binding
+        {
+            *on_delete = OnDeletePolicy::OrphanPreserve;
+        }
+        let rep = diff_documents_semantic(&left, &r_od, &SemanticDiffOptions::default()).unwrap();
+        assert!(
+            rep.entries
+                .iter()
+                .any(|e| e.path.ends_with(".binding.on_delete")),
+            "expected on_delete diff, got {:?}",
+            rep.entries
+        );
+
+        // 2. Mutate EntityAttached::on_target_modify
+        let mut r_om = left.clone();
+        if let BindingKind::EntityAttached {
+            ref mut on_target_modify,
+            ..
+        } = r_om.extensions.records[0].binding
+        {
+            *on_target_modify = OnTargetModifyPolicy::DropExtension;
+        }
+        let rep = diff_documents_semantic(&left, &r_om, &SemanticDiffOptions::default()).unwrap();
+        assert!(
+            rep.entries
+                .iter()
+                .any(|e| e.path.ends_with(".binding.on_target_modify")),
+            "expected on_target_modify diff, got {:?}",
+            rep.entries
+        );
+
+        // 3. Mutate EntityAttached::target_fingerprint
+        let mut r_fp = left.clone();
+        if let BindingKind::EntityAttached {
+            ref mut target_fingerprint,
+            ..
+        } = r_fp.extensions.records[0].binding
+        {
+            *target_fingerprint = 0x2222;
+        }
+        let rep = diff_documents_semantic(&left, &r_fp, &SemanticDiffOptions::default()).unwrap();
+        assert!(
+            rep.entries
+                .iter()
+                .any(|e| e.path.ends_with(".binding.target_fingerprint")),
+            "expected target_fingerprint diff, got {:?}",
+            rep.entries
+        );
+
+        // 4. Mutate MultiEntityAttached::on_any_delete, on_target_modify, target_fingerprints
+        let mut r_multi = left.clone();
+        if let BindingKind::MultiEntityAttached {
+            ref mut on_any_delete,
+            ref mut on_target_modify,
+            ref mut target_fingerprints,
+            ..
+        } = r_multi.extensions.records[1].binding
+        {
+            *on_any_delete = OnDeletePolicy::OrphanPreserve;
+            *on_target_modify = OnTargetModifyPolicy::DropExtension;
+            target_fingerprints[1] = 0xCCCC;
+        }
+        let rep =
+            diff_documents_semantic(&left, &r_multi, &SemanticDiffOptions::default()).unwrap();
+        assert!(rep
+            .entries
+            .iter()
+            .any(|e| e.path.ends_with(".binding.on_any_delete")));
+        assert!(rep
+            .entries
+            .iter()
+            .any(|e| e.path.ends_with(".binding.on_target_modify")));
+        assert!(rep
+            .entries
+            .iter()
+            .any(|e| e.path.ends_with(".binding.target_fingerprints")));
     }
 }

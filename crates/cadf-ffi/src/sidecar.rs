@@ -575,9 +575,26 @@ fn write_id_name_map(body: &mut Vec<u8>, entries: &[(u32, &str)], ctx: &str) -> 
     Ok(())
 }
 
+fn alloc_sidecar_vec<T>(
+    cur: &SidecarCursor<'_>,
+    count: usize,
+    min_entry_bytes: usize,
+) -> FfiResult<Vec<T>> {
+    if count > cur.remaining() / min_entry_bytes {
+        return Err(FfiError::new(
+            CadfStatus::CadfErrFormat,
+            "sidecar entry count exceeds remaining payload",
+        ));
+    }
+    let mut v = Vec::new();
+    v.try_reserve(count)
+        .map_err(|_| FfiError::new(CadfStatus::CadfErrBudget, "sidecar allocation failed"))?;
+    Ok(v)
+}
+
 fn read_id_name_map(cur: &mut SidecarCursor<'_>, ctx: &str) -> FfiResult<Vec<(u32, String)>> {
     let count = cur.read_u32()? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = alloc_sidecar_vec(cur, count, 8)?;
     for _ in 0..count {
         let id = cur.read_u32()?;
         let name = cur.read_str(ctx)?;
@@ -869,7 +886,7 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
             decode_extensions_chunk(ext_bytes, &limits, &mut budget).map_err(FfiError::from)?;
 
         let blob_count = cur.read_u32()? as usize;
-        let mut decoded_blobs = Vec::with_capacity(blob_count);
+        let mut decoded_blobs = alloc_sidecar_vec(&cur, blob_count, 12)?;
         for _ in 0..blob_count {
             let blob_id = cur.read_u64()?;
             let blen = cur.read_u32()? as usize;
@@ -878,7 +895,7 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
         }
 
         let prop_count = cur.read_u32()? as usize;
-        let mut decoded_props = Vec::with_capacity(prop_count);
+        let mut decoded_props = alloc_sidecar_vec(&cur, prop_count, 8)?;
         for _ in 0..prop_count {
             let kstr = cur.read_str("sidecar key")?;
             let vstr = cur.read_str("sidecar value")?;
@@ -901,7 +918,7 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
             old_blocks = read_id_name_map(&mut cur, "block name")?;
 
             let space_count = cur.read_u32()? as usize;
-            old_spaces.reserve(space_count);
+            old_spaces = alloc_sidecar_vec(&cur, space_count, 9)?;
             for _ in 0..space_count {
                 let sid = cur.read_u32()?;
                 let kind = cur.read_u8()?;
@@ -910,7 +927,7 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
             }
 
             let blk_aabb_count = cur.read_u32()? as usize;
-            old_block_aabbs.reserve(blk_aabb_count);
+            old_block_aabbs = alloc_sidecar_vec(&cur, blk_aabb_count, 52)?;
             for _ in 0..blk_aabb_count {
                 let name = cur.read_str("block aabb name")?;
                 let aabb = cur.read_aabb3()?;
@@ -918,7 +935,7 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
             }
 
             let layout_ext_count = cur.read_u32()? as usize;
-            old_layout_extents.reserve(layout_ext_count);
+            old_layout_extents = alloc_sidecar_vec(&cur, layout_ext_count, 53)?;
             for _ in 0..layout_ext_count {
                 let kind = cur.read_u8()?;
                 let name = cur.read_str("layout extents name")?;
@@ -1542,5 +1559,66 @@ mod tests {
             "expected 0 semantic diffs, got {:?}",
             drep.entries
         );
+    }
+
+    fn build_signed_sidecar(version: u16, body: &[u8]) -> Vec<u8> {
+        let checksum = xxh3_64(body);
+        let mut out = Vec::with_capacity(16 + body.len());
+        out.extend_from_slice(&SIDECAR_MAGIC);
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn sidecar_rejects_inflated_wire_counts_without_oom() {
+        let empty_ext = encode_extensions_chunk(&cadf::ExtensionStore::default()).unwrap();
+        let ext_len = u32::try_from(empty_ext.len()).unwrap();
+
+        // Case 1: blob_count = u32::MAX
+        let mut body_blobs = Vec::new();
+        body_blobs.extend_from_slice(&ext_len.to_le_bytes());
+        body_blobs.extend_from_slice(&empty_ext);
+        body_blobs.extend_from_slice(&u32::MAX.to_le_bytes());
+        let blob_bytes = build_signed_sidecar(SIDECAR_VERSION, &body_blobs);
+
+        // Case 2: prop_count = u32::MAX
+        let mut body_props = Vec::new();
+        body_props.extend_from_slice(&ext_len.to_le_bytes());
+        body_props.extend_from_slice(&empty_ext);
+        body_props.extend_from_slice(&0u32.to_le_bytes()); // blob_count = 0
+        body_props.extend_from_slice(&u32::MAX.to_le_bytes()); // prop_count = u32::MAX
+        let prop_bytes = build_signed_sidecar(SIDECAR_VERSION, &body_props);
+
+        // Case 3: v2 layer id-name map count = u32::MAX
+        let mut body_layers = Vec::new();
+        body_layers.extend_from_slice(&ext_len.to_le_bytes());
+        body_layers.extend_from_slice(&empty_ext);
+        body_layers.extend_from_slice(&0u32.to_le_bytes()); // blob_count
+        body_layers.extend_from_slice(&0u32.to_le_bytes()); // prop_count
+        body_layers.extend_from_slice(&u32::MAX.to_le_bytes()); // layer map count
+        let layer_bytes = build_signed_sidecar(SIDECAR_VERSION, &body_layers);
+
+        // Case 4: v2 space_count = u32::MAX
+        let mut body_spaces = Vec::new();
+        body_spaces.extend_from_slice(&ext_len.to_le_bytes());
+        body_spaces.extend_from_slice(&empty_ext);
+        for _ in 0..6 {
+            body_spaces.extend_from_slice(&0u32.to_le_bytes());
+        }
+        body_spaces.extend_from_slice(&u32::MAX.to_le_bytes()); // space_count
+        let space_bytes = build_signed_sidecar(SIDECAR_VERSION, &body_spaces);
+
+        for payload in [&blob_bytes, &prop_bytes, &layer_bytes, &space_bytes] {
+            let handle = Box::into_raw(Box::new(CadfDoc::new(Document::new())));
+            let st =
+                unsafe { cadf_doc_import_sidecar_bytes(handle, payload.as_ptr(), payload.len()) };
+            assert_eq!(st, CadfStatus::CadfErrFormat);
+            unsafe {
+                drop(Box::from_raw(handle));
+            }
+        }
     }
 }
