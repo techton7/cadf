@@ -9,7 +9,12 @@ use cadf::{diff_containers_semantic, verify_container, Limits, SemanticDiffOptio
 use cadf_ffi::*;
 
 fn find_static_lib() -> PathBuf {
-    // Locate `libcadf_ffi.a` in CARGO_TARGET_DIR or workspace target dir.
+    // Locate the `cadf-ffi` staticlib (`libcadf_ffi.a` on Unix/GNU, `cadf_ffi.lib` on MSVC).
+    let lib_name = if cfg!(target_env = "msvc") {
+        "cadf_ffi.lib"
+    } else {
+        "libcadf_ffi.a"
+    };
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -20,11 +25,11 @@ fn find_static_lib() -> PathBuf {
                 .unwrap()
                 .join("target")
         });
-    let debug_lib = target_dir.join("debug").join("libcadf_ffi.a");
+    let debug_lib = target_dir.join("debug").join(lib_name);
     if debug_lib.exists() {
         return debug_lib;
     }
-    let release_lib = target_dir.join("release").join("libcadf_ffi.a");
+    let release_lib = target_dir.join("release").join(lib_name);
     if release_lib.exists() {
         return release_lib;
     }
@@ -43,6 +48,34 @@ fn find_static_lib() -> PathBuf {
     debug_lib
 }
 
+fn configure_clang_link_args(cmd: &mut Command) {
+    #[cfg(target_env = "msvc")]
+    {
+        // Match Rust's dynamic CRT (`/MD`) on Windows MSVC and link required Win32 system libs.
+        cmd.args([
+            "-D_DLL",
+            "-D_MT",
+            "-Xclang",
+            "--dependent-lib=msvcrt",
+            "-lws2_32",
+            "-luserenv",
+            "-lbcrypt",
+            "-lntdll",
+            "-ladvapi32",
+            "-lkernel32",
+            "-llegacy_stdio_definitions",
+        ]);
+    }
+    #[cfg(not(target_env = "msvc"))]
+    {
+        cmd.arg("-lm");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        cmd.args(["-lpthread", "-ldl"]);
+    }
+}
+
 #[test]
 fn compiled_c99_abi_harness_passes() {
     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -51,7 +84,11 @@ fn compiled_c99_abi_harness_passes() {
     let static_lib = find_static_lib();
     let out_dir = std::env::temp_dir().join("cadf-ffi-abi-tests");
     fs::create_dir_all(&out_dir).expect("create temp dir");
-    let bin = out_dir.join("abi_c99");
+    let bin = out_dir.join(if cfg!(windows) {
+        "abi_c99.exe"
+    } else {
+        "abi_c99"
+    });
     let tmp_cadf = out_dir.join("abi_c99_roundtrip.cadf");
 
     let mut cmd = Command::new("clang");
@@ -60,11 +97,9 @@ fn compiled_c99_abi_harness_passes() {
         .arg(&include_dir)
         .arg(&src)
         .arg(&static_lib)
-        .arg("-lm")
         .arg("-o")
         .arg(&bin);
-    #[cfg(target_os = "linux")]
-    cmd.args(["-lpthread", "-ldl"]);
+    configure_clang_link_args(&mut cmd);
 
     let compile = cmd.output().expect("failed to invoke clang");
     assert!(
@@ -94,7 +129,11 @@ fn compiled_cpp17_abi_harness_passes() {
     let static_lib = find_static_lib();
     let out_dir = std::env::temp_dir().join("cadf-ffi-abi-tests");
     fs::create_dir_all(&out_dir).expect("create temp dir");
-    let bin = out_dir.join("abi_cpp17");
+    let bin = out_dir.join(if cfg!(windows) {
+        "abi_cpp17.exe"
+    } else {
+        "abi_cpp17"
+    });
 
     let mut cmd = Command::new("clang++");
     cmd.args(["-std=c++17", "-Wall", "-Wextra", "-Werror"])
@@ -102,11 +141,9 @@ fn compiled_cpp17_abi_harness_passes() {
         .arg(&include_dir)
         .arg(&src)
         .arg(&static_lib)
-        .arg("-lm")
         .arg("-o")
         .arg(&bin);
-    #[cfg(target_os = "linux")]
-    cmd.args(["-lpthread", "-ldl"]);
+    configure_clang_link_args(&mut cmd);
 
     let compile = cmd.output().expect("failed to invoke clang++");
     assert!(
