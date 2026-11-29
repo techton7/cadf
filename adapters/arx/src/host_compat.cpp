@@ -5,11 +5,7 @@
 
 #include "utf8_conv.hpp"
 
-#if defined(CAD_TARGET_BRX)
-#include "ArxUndocumented.h"
-#else
 extern int acdbSetDbmod(AcDbDatabase* pDb, int newVal);
-#endif
 
 namespace cadf_arx {
 

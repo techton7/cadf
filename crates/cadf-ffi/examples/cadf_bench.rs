@@ -493,8 +493,12 @@ fn generate_synthetic_doc(entity_count: usize) -> Result<Document, String> {
     }
     doc.blobs.insert(blob_id, blob_bytes);
 
-    let ext_record_count = 200usize.min(ms.len());
-    for (idx, ent) in ms.iter().take(ext_record_count).enumerate() {
+    let ext_targets: Vec<&Entity> = ms
+        .iter()
+        .filter(|e| matches!(e.geometry, EntityGeometry::Line { .. }))
+        .take(200)
+        .collect();
+    for (idx, ent) in ext_targets.into_iter().enumerate() {
         let fp = canonical_geometry_fingerprint(ent);
         let refs = if idx == 0 {
             vec![TypedRef {
