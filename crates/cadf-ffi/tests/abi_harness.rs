@@ -51,18 +51,18 @@ fn find_static_lib() -> PathBuf {
 fn configure_clang_link_args(cmd: &mut Command) {
     #[cfg(target_env = "msvc")]
     {
-        // Match Rust's dynamic CRT (`/MD`) on Windows MSVC and link required Win32 system libs.
+        // Match Rust's dynamic CRT (`/MD`) on Windows MSVC, allow Clang+newer MSVC STL on runners,
+        // and link required Win32 system libs (including `synchronization` for std futex).
         cmd.args([
-            "-D_DLL",
-            "-D_MT",
-            "-Xclang",
-            "--dependent-lib=msvcrt",
+            "-fms-runtime-lib=dll",
+            "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
             "-lws2_32",
             "-luserenv",
             "-lbcrypt",
             "-lntdll",
             "-ladvapi32",
             "-lkernel32",
+            "-lsynchronization",
             "-llegacy_stdio_definitions",
         ]);
     }
