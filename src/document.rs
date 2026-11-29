@@ -13,8 +13,8 @@ use core::fmt::Write as _;
 use crate::codec::decode_chunk_payload;
 use crate::container::{
     select_active_superblock, ChunkEntry, ChunkFlags, ChunkKind, ChunkSource, CodecId,
-    ContainerReader, SuperblockFlags, SuperblockSlot, Toc, SUPERBLOCK_SLOT_LEN,
-    SUPERBLOCK_TOTAL_LEN,
+    CommitFooter, ContainerReader, SuperblockFlags, SuperblockSlot, Toc, COMMIT_FOOTER_LEN,
+    SUPERBLOCK_SLOT_LEN, SUPERBLOCK_TOTAL_LEN,
 };
 use crate::error::{Error, Result};
 use crate::extensions::{
@@ -169,18 +169,18 @@ impl PartialEq for Document {
     }
 }
 
-struct BuiltChunk {
-    chunk_id: u64,
-    kind: ChunkKind,
-    flags: ChunkFlags,
-    data: Vec<u8>,
-    dependencies: Vec<u64>,
+pub(crate) struct BuiltChunk {
+    pub(crate) chunk_id: u64,
+    pub(crate) kind: ChunkKind,
+    pub(crate) flags: ChunkFlags,
+    pub(crate) data: Vec<u8>,
+    pub(crate) dependencies: Vec<u64>,
 }
 
-struct BuiltDocumentChunks {
-    extensions_used: Vec<crate::container::ExtensionDecl>,
-    extensions_required: Vec<u16>,
-    chunks: Vec<BuiltChunk>,
+pub(crate) struct BuiltDocumentChunks {
+    pub(crate) extensions_used: Vec<crate::container::ExtensionDecl>,
+    pub(crate) extensions_required: Vec<u16>,
+    pub(crate) chunks: Vec<BuiltChunk>,
 }
 
 impl Document {
@@ -345,6 +345,49 @@ impl Document {
         Ok(stats)
     }
 
+    /// Saves this [`Document`] to `path` using the two-phase in-place append-log writer or
+    /// automatic verbatim compaction (`std` feature).
+    ///
+    /// On success, updates `self.source_provenance` to match the committed container so
+    /// subsequent saves reuse untouched chunks with zero re-compression.
+    #[cfg(feature = "std")]
+    pub fn save_append_or_compact(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+        codec: CodecId,
+        options: &crate::append_log::AppendWriteOptions,
+    ) -> Result<crate::append_log::AppendWriteStats> {
+        self.save_append_or_compact_with_config(
+            path,
+            codec,
+            options,
+            &PartitionConfig::default(),
+            ReconcileOptions::default(),
+        )
+    }
+
+    /// Saves this [`Document`] to `path` using the two-phase in-place append-log writer or
+    /// automatic verbatim compaction with explicit spatial partitioning and extension
+    /// reconciliation configuration (`std` feature).
+    #[cfg(feature = "std")]
+    pub fn save_append_or_compact_with_config(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+        codec: CodecId,
+        options: &crate::append_log::AppendWriteOptions,
+        partition_config: &PartitionConfig,
+        reconcile_options: ReconcileOptions,
+    ) -> Result<crate::append_log::AppendWriteStats> {
+        crate::append_log::save_document_impl(
+            self,
+            path.as_ref(),
+            codec,
+            options,
+            partition_config,
+            reconcile_options,
+        )
+    }
+
     /// Opens and decodes a full [`Document`] from any [`ChunkSource`], enforcing O(1)
     /// `extensions_required` gating and DoS limits.
     pub fn open<S: ChunkSource>(
@@ -454,7 +497,7 @@ impl Document {
         Ok(doc)
     }
 
-    fn build_canonical_chunks(
+    pub(crate) fn build_canonical_chunks(
         &self,
         partition_config: &PartitionConfig,
         reconcile_options: ReconcileOptions,
@@ -903,6 +946,17 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
     if superblock
         .flags
         .contains(SuperblockFlags::COMPACT_CANONICAL)
+        && superblock.flags.contains(SuperblockFlags::APPEND_LOG)
+    {
+        report.push_error(
+            "conflicting_superblock_flags",
+            "superblock cannot set both COMPACT_CANONICAL and APPEND_LOG flags",
+        );
+    }
+
+    if superblock
+        .flags
+        .contains(SuperblockFlags::COMPACT_CANONICAL)
         && (active_slot != ActiveSlot::SlotA || !slot_b_zeroed)
     {
         report.push_error(
@@ -961,6 +1015,85 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
     if let Err(err) = verify_xxh3_64(&toc_buf, superblock.toc_checksum) {
         report.push_error("toc_checksum", format!("TOC checksum mismatch: {err}"));
         return report;
+    }
+
+    if superblock.flags.contains(SuperblockFlags::APPEND_LOG) {
+        match checked_add_u64(toc_end, COMMIT_FOOTER_LEN as u64) {
+            Err(err) => {
+                report.push_error(
+                    "commit_footer_offset_overflow",
+                    format!("CommitFooter offset overflow: {err}"),
+                );
+            }
+            Ok(footer_end) if footer_end > file_len => {
+                report.push_error(
+                    "missing_commit_footer",
+                    format!(
+                        "APPEND_LOG container truncated before 48-byte CommitFooter (need {footer_end}, file_len {file_len})"
+                    ),
+                );
+            }
+            Ok(_) => {
+                if let Err(err) = work_budget.pay(COMMIT_FOOTER_LEN as u64) {
+                    report.push_error("work_budget", format!("{err}"));
+                    return report;
+                }
+                let mut footer_buf = [0u8; COMMIT_FOOTER_LEN];
+                if let Err(err) = source.read_range(toc_end, &mut footer_buf) {
+                    report.push_error(
+                        "commit_footer_read",
+                        format!("failed to read CommitFooter at offset {toc_end}: {err}"),
+                    );
+                } else {
+                    match CommitFooter::from_bytes(&footer_buf) {
+                        Err(err) => {
+                            report.push_error(
+                                "corrupt_commit_footer",
+                                format!("CommitFooter validation failed: {err}"),
+                            );
+                        }
+                        Ok(footer) => {
+                            if footer.generation != superblock.generation {
+                                report.push_error(
+                                    "commit_footer_mismatch",
+                                    format!(
+                                        "CommitFooter generation {} does not match superblock generation {}",
+                                        footer.generation, superblock.generation
+                                    ),
+                                );
+                            }
+                            if footer.prev_toc_offset != superblock.prev_toc_offset {
+                                report.push_error(
+                                    "commit_footer_mismatch",
+                                    format!(
+                                        "CommitFooter prev_toc_offset {} does not match superblock prev_toc_offset {}",
+                                        footer.prev_toc_offset, superblock.prev_toc_offset
+                                    ),
+                                );
+                            }
+                            if footer.toc_offset != superblock.toc_offset {
+                                report.push_error(
+                                    "commit_footer_mismatch",
+                                    format!(
+                                        "CommitFooter toc_offset {} does not match superblock toc_offset {}",
+                                        footer.toc_offset, superblock.toc_offset
+                                    ),
+                                );
+                            }
+                            if footer.toc_len != superblock.toc_len {
+                                report.push_error(
+                                    "commit_footer_mismatch",
+                                    format!(
+                                        "CommitFooter toc_len {} does not match superblock toc_len {}",
+                                        footer.toc_len, superblock.toc_len
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let toc = match Toc::decode(
@@ -1746,40 +1879,24 @@ pub fn doctor_container<S: ChunkSource>(source: &S, limits: Limits) -> DoctorRep
                                     &limits,
                                     &mut budget,
                                 ) {
-                                    if let Ok(mut ranges) =
-                                        try_vec_with_capacity::<(u64, u64)>(toc.chunks.len())
-                                    {
-                                        for c in &toc.chunks {
-                                            if c.flags.is_disposable() {
-                                                disposable_chunk_count += 1;
-                                                disposable_bytes = disposable_bytes
-                                                    .saturating_add(c.compressed_len);
-                                            }
-                                            ranges.push((
-                                                c.offset,
-                                                c.offset.saturating_add(c.compressed_len),
-                                            ));
+                                    for c in &toc.chunks {
+                                        if c.flags.is_disposable() {
+                                            disposable_chunk_count += 1;
+                                            disposable_bytes =
+                                                disposable_bytes.saturating_add(c.compressed_len);
                                         }
-                                        ranges.sort_unstable_by_key(|&(start, _)| start);
-                                        let mut cursor = SUPERBLOCK_TOTAL_LEN as u64;
-                                        for (start, end) in ranges {
-                                            // Allow up to 7 bytes of 8-byte alignment padding before each chunk.
-                                            let aligned = (cursor.saturating_add(7)) & !7u64;
-                                            if start > aligned {
-                                                dead_bytes =
-                                                    dead_bytes.saturating_add(start - aligned);
-                                            }
-                                            cursor = end;
-                                        }
-                                        let aligned_toc = (cursor.saturating_add(7)) & !7u64;
-                                        if sb.toc_offset > aligned_toc {
-                                            dead_bytes = dead_bytes
-                                                .saturating_add(sb.toc_offset - aligned_toc);
-                                        }
-                                        if file_len > toc_end {
-                                            dead_bytes =
-                                                dead_bytes.saturating_add(file_len - toc_end);
-                                        }
+                                    }
+                                    let has_valid_commit_footer = has_valid_append_commit_footer(
+                                        source, file_len, &sb, toc_end,
+                                    );
+                                    if let Ok(computed) = compute_dead_bytes(
+                                        file_len,
+                                        &toc.chunks,
+                                        sb.toc_offset,
+                                        sb.toc_len,
+                                        has_valid_commit_footer,
+                                    ) {
+                                        dead_bytes = computed;
                                     }
                                 }
                             }
@@ -1816,10 +1933,18 @@ pub fn doctor_container<S: ChunkSource>(source: &S, limits: Limits) -> DoctorRep
             );
         }
     }
+    let payload_len = file_len.saturating_sub(SUPERBLOCK_TOTAL_LEN as u64);
     if dead_bytes > 0 {
-        recommendations.push(format!(
-            "Compact container via canonical snapshot re-save to reclaim {dead_bytes} unreferenced bytes."
-        ));
+        if payload_len > 0 && dead_bytes.saturating_mul(100) > payload_len.saturating_mul(25) {
+            let pct = dead_bytes.saturating_mul(100) / payload_len;
+            recommendations.push(format!(
+                "Compaction recommended: dead bytes ({dead_bytes} bytes, {pct}% of payload) exceed 25% threshold; compact container via canonical snapshot re-save."
+            ));
+        } else {
+            recommendations.push(format!(
+                "Compact container via canonical snapshot re-save to reclaim {dead_bytes} unreferenced bytes."
+            ));
+        }
     }
     if !stale_binding_records.is_empty() {
         recommendations.push(format!(
@@ -1852,6 +1977,73 @@ pub fn doctor_container<S: ChunkSource>(source: &S, limits: Limits) -> DoctorRep
         verify,
         recommendations,
     }
+}
+
+fn has_valid_append_commit_footer<S: ChunkSource>(
+    source: &S,
+    file_len: u64,
+    sb: &SuperblockSlot,
+    toc_end: u64,
+) -> bool {
+    if !sb.flags.contains(SuperblockFlags::APPEND_LOG) {
+        return false;
+    }
+    let Ok(footer_end) = checked_add_u64(toc_end, COMMIT_FOOTER_LEN as u64) else {
+        return false;
+    };
+    if footer_end > file_len {
+        return false;
+    }
+    let mut footer_buf = [0u8; COMMIT_FOOTER_LEN];
+    if source.read_range(toc_end, &mut footer_buf).is_err() {
+        return false;
+    }
+    let Ok(footer) = CommitFooter::from_bytes(&footer_buf) else {
+        return false;
+    };
+    footer.generation == sb.generation
+        && footer.prev_toc_offset == sb.prev_toc_offset
+        && footer.toc_offset == sb.toc_offset
+        && footer.toc_len == sb.toc_len
+}
+
+pub(crate) fn compute_dead_bytes(
+    file_len: u64,
+    chunks: &[ChunkEntry],
+    toc_offset: u64,
+    toc_len: u64,
+    has_valid_commit_footer: bool,
+) -> Result<u64> {
+    let mut ranges = try_vec_with_capacity::<(u64, u64)>(chunks.len())?;
+    for c in chunks {
+        ranges.push((c.offset, c.offset.saturating_add(c.compressed_len)));
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+
+    let mut dead_bytes = 0u64;
+    let mut cursor = SUPERBLOCK_TOTAL_LEN as u64;
+    for (start, end) in ranges {
+        // Allow up to 7 bytes of 8-byte alignment padding before each chunk.
+        let aligned = (cursor.saturating_add(7)) & !7u64;
+        if start > aligned {
+            dead_bytes = dead_bytes.saturating_add(start - aligned);
+        }
+        cursor = end;
+    }
+    let aligned_toc = (cursor.saturating_add(7)) & !7u64;
+    if toc_offset > aligned_toc {
+        dead_bytes = dead_bytes.saturating_add(toc_offset - aligned_toc);
+    }
+    let toc_end = toc_offset.saturating_add(toc_len);
+    let live_end = if has_valid_commit_footer {
+        toc_end.saturating_add(COMMIT_FOOTER_LEN as u64)
+    } else {
+        toc_end
+    };
+    if file_len > live_end {
+        dead_bytes = dead_bytes.saturating_add(file_len - live_end);
+    }
+    Ok(dead_bytes)
 }
 
 /// Opens a container for inspection/diffing without rejecting unknown `extensions_required`.

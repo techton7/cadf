@@ -27,6 +27,18 @@ pub const TOC_MAGIC: [u8; 4] = *b"CTOC";
 /// Encoded TOC schema version supported by v0.1.
 pub const TOC_VERSION: u16 = 1;
 
+/// Four-byte magic prefix identifying a trailing CADF v0.2 [`CommitFooter`].
+pub const COMMIT_FOOTER_MAGIC: [u8; 4] = *b"CFTR";
+
+/// Encoded [`CommitFooter`] schema version supported by v0.2.
+pub const COMMIT_FOOTER_VERSION: u16 = 1;
+
+/// Fixed byte length of an encoded [`CommitFooter`] (48 bytes).
+pub const COMMIT_FOOTER_LEN: usize = 48;
+
+/// Byte offset of the trailing `xxHash3-64` checksum inside a [`CommitFooter`].
+const COMMIT_FOOTER_CHECKSUM_OFFSET: usize = COMMIT_FOOTER_LEN - 8;
+
 /// Maximum number of extension declarations permitted in a single TOC.
 const MAX_EXTENSIONS: usize = 4096;
 
@@ -252,6 +264,123 @@ pub fn select_active_superblock(header: &[u8; SUPERBLOCK_TOTAL_LEN]) -> Result<S
         (Err(_), Err(_)) => Err(Error::CorruptSuperblock(
             "both superblock slots failed validation",
         )),
+    }
+}
+
+/// Trailing 48-byte commit footer stored immediately at `toc_offset + toc_len`
+/// in [`SuperblockFlags::APPEND_LOG`] containers.
+///
+/// Binary layout (48 bytes, little-endian):
+/// - `0..4`: `magic` (`b"CFTR"`, [`COMMIT_FOOTER_MAGIC`])
+/// - `4..6`: `version` (`u16 = 1`, [`COMMIT_FOOTER_VERSION`])
+/// - `6..8`: `reserved` (`u16 = 0`)
+/// - `8..16`: `generation` (`u64`, matches active superblock `generation`)
+/// - `16..24`: `prev_toc_offset` (`u64`, matches active superblock `prev_toc_offset`)
+/// - `24..32`: `toc_offset` (`u64`, matches active superblock `toc_offset`)
+/// - `32..40`: `toc_len` (`u64`, matches active superblock `toc_len`)
+/// - `40..48`: `footer_checksum` (`u64`, `xxHash3-64` over bytes `0..40`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CommitFooter {
+    /// Commit footer schema version (expected to be [`COMMIT_FOOTER_VERSION`]).
+    pub version: u16,
+    /// Strictly monotonic commit generation matching the active [`SuperblockSlot`].
+    pub generation: u64,
+    /// Previous TOC byte offset matching [`SuperblockSlot::prev_toc_offset`].
+    pub prev_toc_offset: u64,
+    /// Byte offset of the Tail TOC matching [`SuperblockSlot::toc_offset`].
+    pub toc_offset: u64,
+    /// Byte length of the Tail TOC matching [`SuperblockSlot::toc_len`].
+    pub toc_len: u64,
+    /// `xxHash3-64` checksum over bytes `0..40` of the encoded footer.
+    pub footer_checksum: u64,
+}
+
+impl CommitFooter {
+    /// Creates a new [`CommitFooter`] with [`COMMIT_FOOTER_VERSION`] and a freshly computed
+    /// `xxHash3-64` checksum over bytes `0..40`.
+    #[must_use]
+    pub fn new(generation: u64, prev_toc_offset: u64, toc_offset: u64, toc_len: u64) -> Self {
+        let mut prefix = [0u8; COMMIT_FOOTER_CHECKSUM_OFFSET];
+        prefix[0..4].copy_from_slice(&COMMIT_FOOTER_MAGIC);
+        prefix[4..6].copy_from_slice(&COMMIT_FOOTER_VERSION.to_le_bytes());
+        // 6..8 reserved zero bytes
+        prefix[8..16].copy_from_slice(&generation.to_le_bytes());
+        prefix[16..24].copy_from_slice(&prev_toc_offset.to_le_bytes());
+        prefix[24..32].copy_from_slice(&toc_offset.to_le_bytes());
+        prefix[32..40].copy_from_slice(&toc_len.to_le_bytes());
+        let footer_checksum = xxh3_64(&prefix);
+
+        Self {
+            version: COMMIT_FOOTER_VERSION,
+            generation,
+            prev_toc_offset,
+            toc_offset,
+            toc_len,
+            footer_checksum,
+        }
+    }
+
+    /// Encodes this [`CommitFooter`] into its 48-byte little-endian wire representation.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; COMMIT_FOOTER_LEN] {
+        let mut buf = [0u8; COMMIT_FOOTER_LEN];
+        buf[0..4].copy_from_slice(&COMMIT_FOOTER_MAGIC);
+        buf[4..6].copy_from_slice(&self.version.to_le_bytes());
+        // 6..8 reserved zero bytes
+        buf[8..16].copy_from_slice(&self.generation.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.prev_toc_offset.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.toc_offset.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.toc_len.to_le_bytes());
+        buf[COMMIT_FOOTER_CHECKSUM_OFFSET..COMMIT_FOOTER_LEN]
+            .copy_from_slice(&self.footer_checksum.to_le_bytes());
+        buf
+    }
+
+    /// Decodes and validates a 48-byte [`CommitFooter`], verifying magic, version,
+    /// `reserved == 0`, and the `xxHash3-64` checksum over bytes `0..40`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < COMMIT_FOOTER_LEN {
+            return Err(Error::UnexpectedEof {
+                expected: COMMIT_FOOTER_LEN as u64,
+                actual: bytes.len() as u64,
+            });
+        }
+        if bytes.len() > COMMIT_FOOTER_LEN {
+            return Err(Error::InvalidData("commit footer exceeds 48 bytes"));
+        }
+
+        if bytes[0..4] != COMMIT_FOOTER_MAGIC {
+            return Err(Error::InvalidData("invalid commit footer magic bytes"));
+        }
+
+        let version = read_u16_le(bytes, 4)?;
+        if version != COMMIT_FOOTER_VERSION {
+            return Err(Error::InvalidData("unsupported commit footer version"));
+        }
+
+        let reserved = read_u16_le(bytes, 6)?;
+        if reserved != 0 {
+            return Err(Error::InvalidData(
+                "commit footer reserved field must be zero",
+            ));
+        }
+
+        let generation = read_u64_le(bytes, 8)?;
+        let prev_toc_offset = read_u64_le(bytes, 16)?;
+        let toc_offset = read_u64_le(bytes, 24)?;
+        let toc_len = read_u64_le(bytes, 32)?;
+        let footer_checksum = read_u64_le(bytes, COMMIT_FOOTER_CHECKSUM_OFFSET)?;
+
+        verify_xxh3_64(&bytes[..COMMIT_FOOTER_CHECKSUM_OFFSET], footer_checksum)?;
+
+        Ok(Self {
+            version,
+            generation,
+            prev_toc_offset,
+            toc_offset,
+            toc_len,
+            footer_checksum,
+        })
     }
 }
 
@@ -1842,5 +1971,78 @@ mod tests {
         assert_eq!(reader.read_raw_chunk(99).expect("read chunk 99"), payload);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn commit_footer_roundtrip_and_validation() {
+        let footer = CommitFooter::new(7, 8192, 16384, 512);
+        assert_eq!(footer.version, COMMIT_FOOTER_VERSION);
+        assert_eq!(footer.generation, 7);
+        assert_eq!(footer.prev_toc_offset, 8192);
+        assert_eq!(footer.toc_offset, 16384);
+        assert_eq!(footer.toc_len, 512);
+
+        let bytes = footer.to_bytes();
+        assert_eq!(bytes.len(), COMMIT_FOOTER_LEN);
+        assert_eq!(&bytes[0..4], &COMMIT_FOOTER_MAGIC);
+        let decoded = CommitFooter::from_bytes(&bytes).expect("decode valid commit footer");
+        assert_eq!(decoded, footer);
+
+        // Truncated footer fails with UnexpectedEof.
+        assert!(matches!(
+            CommitFooter::from_bytes(&bytes[..COMMIT_FOOTER_LEN - 1]),
+            Err(Error::UnexpectedEof {
+                expected: 48,
+                actual: 47
+            })
+        ));
+
+        // Oversized footer fails with InvalidData.
+        let mut oversized = bytes.to_vec();
+        oversized.push(0);
+        assert!(matches!(
+            CommitFooter::from_bytes(&oversized),
+            Err(Error::InvalidData(_))
+        ));
+
+        // Bad magic fails.
+        let mut bad_magic = bytes;
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            CommitFooter::from_bytes(&bad_magic),
+            Err(Error::InvalidData(_))
+        ));
+
+        // Bad version fails.
+        let mut bad_ver = bytes;
+        bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert!(matches!(
+            CommitFooter::from_bytes(&bad_ver),
+            Err(Error::InvalidData(_))
+        ));
+
+        // Non-zero reserved fails.
+        let mut bad_res = bytes;
+        bad_res[6..8].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(
+            CommitFooter::from_bytes(&bad_res),
+            Err(Error::InvalidData(_))
+        ));
+
+        // Corrupted checksum fails with ChecksumMismatch.
+        let mut bad_crc = bytes;
+        bad_crc[47] ^= 0x01;
+        assert!(matches!(
+            CommitFooter::from_bytes(&bad_crc),
+            Err(Error::ChecksumMismatch { .. })
+        ));
+
+        // Tampering with generation without updating checksum fails with ChecksumMismatch.
+        let mut bad_gen = bytes;
+        bad_gen[8..16].copy_from_slice(&99u64.to_le_bytes());
+        assert!(matches!(
+            CommitFooter::from_bytes(&bad_gen),
+            Err(Error::ChecksumMismatch { .. })
+        ));
     }
 }

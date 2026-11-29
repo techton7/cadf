@@ -243,7 +243,7 @@ fn create_sibling_temp_file(parent: &Path, target: &Path) -> Result<(PathBuf, Fi
     )))
 }
 
-fn sync_file_durable(file: &File) -> std::io::Result<()> {
+pub(crate) fn sync_file_durable(file: &File) -> std::io::Result<()> {
     match file.sync_all() {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::Unsupported => file.sync_data(),

@@ -62,6 +62,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "std")]
+pub mod append_log;
 pub mod codec;
 pub mod container;
 pub mod document;
@@ -79,6 +81,11 @@ pub mod writer;
 
 use core::fmt;
 
+#[cfg(feature = "std")]
+pub use append_log::{
+    AppendCommitMode, AppendCrashPoint, AppendLogWriter, AppendWriteOptions, AppendWriteStats,
+    DEFAULT_MAX_DEAD_RATIO_PERCENT, DEFAULT_MIN_APPEND_FILE_BYTES,
+};
 pub use codec::{
     byte_stream_split, byte_stream_split_f64, byte_stream_unsplit, byte_stream_unsplit_f64,
     decode_chunk_payload, encode_chunk_payload,
@@ -87,8 +94,9 @@ pub use codec::{
 pub use container::FileSource;
 pub use container::{
     encode_dual_superblock, select_active_superblock, ChunkEntry, ChunkFlags, ChunkKind,
-    ChunkSource, CodecId, ContainerReader, ExtensionDecl, SliceSource, SuperblockFlags,
-    SuperblockSlot, Toc, SUPERBLOCK_SLOT_LEN, SUPERBLOCK_TOTAL_LEN, TOC_MAGIC, TOC_VERSION,
+    ChunkSource, CodecId, CommitFooter, ContainerReader, ExtensionDecl, SliceSource,
+    SuperblockFlags, SuperblockSlot, Toc, COMMIT_FOOTER_LEN, COMMIT_FOOTER_MAGIC,
+    COMMIT_FOOTER_VERSION, SUPERBLOCK_SLOT_LEN, SUPERBLOCK_TOTAL_LEN, TOC_MAGIC, TOC_VERSION,
 };
 pub use document::{
     diff_containers, doctor_container, inspect_container, local_tile_chunk_id,
