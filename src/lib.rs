@@ -83,6 +83,12 @@ pub use codec::{
     byte_stream_split, byte_stream_split_f64, byte_stream_unsplit, byte_stream_unsplit_f64,
     decode_chunk_payload, encode_chunk_payload,
 };
+#[cfg(all(feature = "codec-zstd-native", not(target_arch = "wasm32")))]
+pub use codec::{decode_zstd_native, encode_zstd_native};
+#[cfg(feature = "codec-zstd")]
+pub use codec::{decode_zstd_ruzstd, encode_zstd_ruzstd};
+#[cfg(feature = "codec-pco")]
+pub use codec::{encode_pco_typed, PcoDtype};
 #[cfg(feature = "std")]
 pub use container::FileSource;
 pub use container::{
